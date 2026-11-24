@@ -36,6 +36,7 @@
             pkgs.pkg-config
             pkgs.cacert
           ];
+          buildInputs = [ pkgs.zstd pkgs.aws-lc ];
 
           # reqwest/rustls loads the OS trust store eagerly; the sandbox has none.
           preCheck = ''
