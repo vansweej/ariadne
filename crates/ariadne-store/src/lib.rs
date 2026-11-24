@@ -2,4 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod reader;
+pub mod record;
+pub mod schema;
 pub mod sql;
