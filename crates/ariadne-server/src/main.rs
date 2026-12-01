@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use ariadne_server::refresh::{CommandRefresher, NoRefresh, Refresher};
+use ariadne_server::refresh::{CommandRefresher, NoRefresh, RefreshConfig, Refresher};
 use ariadne_server::server::AriadneServer;
 use ariadne_store::config::StoreConfig;
 use ariadne_store::embed::OllamaEmbedder;
@@ -32,9 +32,18 @@ async fn main() -> anyhow::Result<()> {
         None
     };
     let embedder = OllamaEmbedder::new(&cfg)?;
-    let refresher: Arc<dyn Refresher> = match CommandRefresher::from_env(&get_env) {
-        Some(r) => Arc::new(r),
-        None => Arc::new(NoRefresh),
+    let refresher: Arc<dyn Refresher> = match RefreshConfig::from_env(&get_env) {
+        Ok(Some(c)) => {
+            for w in &c.warnings {
+                eprintln!("ariadne: {w}");
+            }
+            Arc::new(CommandRefresher::new(c))
+        }
+        Ok(None) => Arc::new(NoRefresh),
+        Err(e) => {
+            eprintln!("ariadne: refresh disabled: {e}");
+            Arc::new(NoRefresh)
+        }
     };
     let server = AriadneServer::new(
         reader,
