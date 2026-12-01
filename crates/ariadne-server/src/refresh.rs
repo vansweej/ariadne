@@ -2,16 +2,23 @@
 //!
 //! Unix-only: refresh commands run in their own process group; on timeout the
 //! group is SIGKILLed and the leader reaped before the next refresh can start.
+//!
+//! Refreshes are serialised across processes by an exclusive `flock` on
+//! `<db>.refresh.lock` (see [`lock_path_for`]). The lock is handed to the
+//! refresh child as its stdin, so an orphaned indexer still holds it. A busy
+//! lock skips the refresh; any other lock error fails closed.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ariadne_store::config::StoreConfig;
+use ariadne_store::config::{legacy_db_path, StoreConfig};
 use async_trait::async_trait;
+use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
 use rustix::process::{kill_process_group, Pid, Signal};
 use tokio::io::AsyncReadExt;
@@ -93,6 +100,14 @@ pub enum RefreshError {
         /// Operating-system error text.
         message: String,
     },
+    /// The cross-process refresh lock could not be opened or locked.
+    #[error("could not take refresh lock {}: {message}", .path.display())]
+    Lock {
+        /// The lock file.
+        path: PathBuf,
+        /// Operating-system error text.
+        message: String,
+    },
 }
 
 impl RefreshError {
@@ -106,6 +121,7 @@ impl RefreshError {
             Self::Exit { code: None, .. } => "terminated by signal".to_string(),
             Self::Spawn { .. } => "command could not be started".to_string(),
             Self::Wait { .. } => "command could not be awaited".to_string(),
+            Self::Lock { .. } => "refresh lock could not be taken".to_string(),
         }
     }
 }
@@ -170,6 +186,15 @@ pub fn meta_path_for(db_path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Cross-process refresh lock for `db_path`: the db path with `.refresh.lock`
+/// appended. One lock per db, because every index run rewrites the global meta
+/// file.
+pub fn lock_path_for(db_path: &Path) -> PathBuf {
+    let mut s: OsString = db_path.as_os_str().to_os_string();
+    s.push(".refresh.lock");
+    PathBuf::from(s)
+}
+
 /// Why a refresh command template was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RefreshConfigError {
@@ -201,6 +226,8 @@ pub struct RefreshConfig {
     pub backoff: Duration,
     /// Staleness metadata file written by the indexer.
     pub meta_path: PathBuf,
+    /// Cross-process lock taken around every refresh run.
+    pub lock_path: PathBuf,
     /// Non-fatal problems found while reading the configuration.
     pub warnings: Vec<String>,
 }
@@ -259,7 +286,8 @@ impl RefreshConfig {
     /// `ARIADNE_REFRESH_DEBOUNCE_SECS` and `ARIADNE_REFRESH_BACKOFF_SECS`.
     ///
     /// `Ok(None)` when the command is empty or unset. Invalid numbers fall back
-    /// to their defaults with a warning.
+    /// to their defaults with a warning. The lock path is derived from the db
+    /// path with [`lock_path_for`].
     pub fn from_env(
         get_env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, RefreshConfigError> {
@@ -277,6 +305,7 @@ impl RefreshConfig {
         check_order(&argv, &mut warnings)?;
         let db_path = StoreConfig::from_env(get_env).db_path;
         let meta_path = meta_path_for(&db_path);
+        let lock_path = lock_path_for(&db_path);
         if let Some(v) = argv
             .iter()
             .position(|a| a == "--db-path")
@@ -285,6 +314,21 @@ impl RefreshConfig {
             if Path::new(v) != db_path {
                 warnings.push(format!(
                     "ARIADNE_REFRESH_CMD passes --db-path {v:?} but ariadne reads {db_path:?}; a manual index run cannot clear a timeout pause before restart"
+                ));
+            }
+        }
+        if let Some(tok) = argv.iter().find(|a| a.starts_with("--db-path=")) {
+            warnings.push(format!(
+                "ARIADNE_REFRESH_CMD passes {tok:?}, but index-codebase only accepts the split form --db-path VALUE; it would ignore it and write its default db"
+            ));
+        } else if !argv.iter().any(|a| a == "--db-path") {
+            let default = legacy_db_path(get_env);
+            if db_path != default {
+                warnings.push(format!(
+                    "ARIADNE_REFRESH_CMD has no --db-path but ariadne reads {}; index-codebase would write its default {} instead (add --db-path {})",
+                    db_path.display(),
+                    default.display(),
+                    db_path.display()
                 ));
             }
         }
@@ -318,6 +362,7 @@ impl RefreshConfig {
             debounce,
             backoff,
             meta_path,
+            lock_path,
             warnings,
         }))
     }
@@ -451,6 +496,54 @@ impl Backoff {
     }
 }
 
+/// Longer than any refresh run can hold the lock (max timeout plus reap bound).
+const BUSY_ESCALATE_AFTER: Duration = Duration::from_secs(MAX_TIMEOUT_SECS + REAP_BOUND.as_secs());
+
+/// Tracks how long the cross-process refresh lock has been busy without
+/// interruption; in memory, per process; a poisoned mutex fails open.
+pub struct BusyWatch {
+    after: Duration,
+    since: Mutex<Option<Instant>>,
+}
+
+impl BusyWatch {
+    /// Create a watch that escalates once the lock has been busy for `after`.
+    pub fn new(after: Duration) -> Self {
+        Self {
+            after,
+            since: Mutex::new(None),
+        }
+    }
+
+    /// Record a busy lock at `now`. Returns how long the streak has lasted once
+    /// it reaches the bound, otherwise `None`.
+    pub fn note_busy(&self, now: Instant) -> Option<Duration> {
+        let Ok(mut since) = self.since.lock() else {
+            return None;
+        };
+        let start = *since.get_or_insert(now);
+        let held = now.saturating_duration_since(start);
+        (held >= self.after).then_some(held)
+    }
+
+    /// End the current busy streak.
+    pub fn clear(&self) {
+        if let Ok(mut since) = self.since.lock() {
+            *since = None;
+        }
+    }
+}
+
+/// Stderr line for a refresh lock that has stayed busy past the bound.
+pub fn busy_lock_message(lock: &Path, held_for: Duration) -> String {
+    format!(
+        "every refresh attempt for {}s found refresh lock {} busy; if no index run is active, a leftover process holds it (check: lsof {})",
+        held_for.as_secs(),
+        lock.display(),
+        lock.display()
+    )
+}
+
 /// Refresher that runs an external command.
 pub struct CommandRefresher {
     argv: Vec<String>,
@@ -458,7 +551,55 @@ pub struct CommandRefresher {
     debounce: Debouncer,
     backoff: Backoff,
     meta_path: PathBuf,
+    lock_path: PathBuf,
+    // in-process fast path; the flock on `lock_path` excludes other processes
     lock: tokio::sync::Mutex<()>,
+    busy: BusyWatch,
+}
+
+/// Exclusive, non-blocking `flock` on the refresh lock file; released when
+/// every fd sharing its open file description is closed. Never unlocked
+/// explicitly.
+struct RefreshLock {
+    path: PathBuf,
+    file: File,
+}
+
+impl RefreshLock {
+    /// `Ok(None)` when another holder has the lock; `Err` on any other I/O error.
+    fn try_acquire(path: &Path) -> Result<Option<Self>, RefreshError> {
+        let lock_err = |message: String| RefreshError::Lock {
+            path: path.to_path_buf(),
+            message,
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| lock_err(e.to_string()))?;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Some(Self {
+                path: path.to_path_buf(),
+                file,
+            })),
+            Err(e) if e == Errno::WOULDBLOCK => Ok(None),
+            Err(e) => Err(lock_err(e.to_string())),
+        }
+    }
+
+    /// A duplicate of the lock fd for the child's stdin, so the child and its
+    /// descendants keep the lock held after ariadne's own handle is gone.
+    fn child_stdin(&self) -> Result<Stdio, RefreshError> {
+        self.file
+            .try_clone()
+            .map(Stdio::from)
+            .map_err(|e| RefreshError::Lock {
+                path: self.path.clone(),
+                message: e.to_string(),
+            })
+    }
 }
 
 impl CommandRefresher {
@@ -470,7 +611,9 @@ impl CommandRefresher {
             debounce: Debouncer::new(config.debounce),
             backoff: Backoff::new(config.backoff),
             meta_path: config.meta_path,
+            lock_path: config.lock_path,
             lock: tokio::sync::Mutex::new(()),
+            busy: BusyWatch::new(BUSY_ESCALATE_AFTER),
         }
     }
 
@@ -536,15 +679,47 @@ async fn read_tail(reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
     }
 }
 
-async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshError> {
+/// The error for a failed `wait` on the refresh child.
+fn wait_failed(e: &std::io::Error) -> RefreshError {
+    RefreshError::Wait {
+        message: e.to_string(),
+    }
+}
+
+/// Map the child's exit status to a result; a failure carries the stderr tail.
+fn exit_result(status: std::process::ExitStatus, stderr_tail: String) -> Result<(), RefreshError> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(RefreshError::Exit {
+            code: status.code(),
+            stderr_tail,
+        })
+    }
+}
+
+/// Run `argv` with the lock as its stdin.
+///
+/// The child's fd 0 shares the lock's open file description: the lock stays
+/// held while any descendant keeps it, also if ariadne dies. Never unlock
+/// explicitly.
+async fn run_command(
+    argv: &[String],
+    timeout: Duration,
+    lock: &RefreshLock,
+) -> Result<(), RefreshError> {
     let Some((program, args)) = argv.split_first() else {
         return Err(RefreshError::Spawn {
             message: "empty refresh command".to_string(),
         });
     };
+    let stdin = lock.child_stdin()?;
     let mut cmd = tokio::process::Command::new(program);
+    // the child's fd 0 shares the lock's open file description: the lock stays
+    // held while any descendant keeps it, also if ariadne dies; never unlock
+    // explicitly
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -572,22 +747,12 @@ async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshEr
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             guard.disarm();
-            let tail = read_tail(reader).await;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(RefreshError::Exit {
-                    code: status.code(),
-                    stderr_tail: tail,
-                })
-            }
+            exit_result(status, read_tail(reader).await)
         }
         Ok(Err(e)) => {
             guard.fire();
             reader.abort();
-            Err(RefreshError::Wait {
-                message: e.to_string(),
-            })
+            Err(wait_failed(&e))
         }
         Err(_) => {
             // the leader is still unreaped, so its pid cannot have been reused
@@ -628,11 +793,27 @@ impl Refresher for CommandRefresher {
         let Ok(_lock) = self.lock.try_lock() else {
             return Ok(RefreshStatus::Busy);
         };
+        let file_lock = match RefreshLock::try_acquire(&self.lock_path) {
+            Ok(Some(lock)) => {
+                self.busy.clear();
+                lock
+            }
+            Ok(None) => {
+                if let Some(held) = self.busy.note_busy(Instant::now()) {
+                    eprintln!("ariadne: {}", busy_lock_message(&self.lock_path, held));
+                }
+                return Ok(RefreshStatus::Busy);
+            }
+            Err(e) => {
+                self.backoff.trip_window(repo, Instant::now());
+                return Err(e);
+            }
+        };
         if !self.debounce.should_run(repo, Instant::now()) {
             return Ok(RefreshStatus::Debounced);
         }
         let argv = build_argv(&self.argv, repo);
-        match run_command(&argv, self.timeout).await {
+        match run_command(&argv, self.timeout, &file_lock).await {
             Ok(()) => {
                 self.backoff.clear(repo);
                 Ok(RefreshStatus::Refreshed)
@@ -652,7 +833,19 @@ impl Refresher for CommandRefresher {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    static NEXT_LOCK: AtomicUsize = AtomicUsize::new(0);
+
+    fn unique_lock_path() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "ariadne-test-{}-{}.refresh.lock",
+            std::process::id(),
+            NEXT_LOCK.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
 
     fn sh(script: &str) -> Vec<String> {
         vec!["sh".to_string(), "-c".to_string(), script.to_string()]
@@ -665,7 +858,40 @@ mod tests {
             debounce,
             backoff: Duration::from_secs(600),
             meta_path: PathBuf::from("/nonexistent/ariadne-test.meta.json"),
+            lock_path: unique_lock_path(),
             warnings: Vec::new(),
+        }
+    }
+
+    /// Poll until the lock at `path` can be taken, or panic after `bound`.
+    async fn wait_for_lock(path: &Path, bound: Duration) -> RefreshLock {
+        let start = Instant::now();
+        loop {
+            if let Some(lock) = RefreshLock::try_acquire(path).expect("lock io") {
+                return lock;
+            }
+            assert!(
+                start.elapsed() < bound,
+                "lock {} was not released within {bound:?}",
+                path.display()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Retry while the refresh is `Busy` (a just-released lock can look held
+    /// for a few milliseconds); `Busy` records nothing, so this is safe.
+    async fn refresh_when_not_busy(
+        r: &CommandRefresher,
+        repo: &str,
+    ) -> Result<RefreshStatus, RefreshError> {
+        let start = Instant::now();
+        loop {
+            let result = r.refresh(repo).await;
+            if result != Ok(RefreshStatus::Busy) || start.elapsed() >= Duration::from_secs(3) {
+                return result;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -891,6 +1117,79 @@ mod tests {
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
+    #[test]
+    fn config_warns_db_path_equals_form_ignored() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --db-path=/db --ttl 3650",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--db-path="));
+    }
+
+    #[test]
+    fn config_warns_custom_db_path_without_flag() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("has no --db-path"));
+    }
+
+    #[test]
+    fn config_default_db_path_without_flag_no_warning() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
+            ("HOME", "/h"),
+        ]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn config_explicit_default_db_path_without_flag_no_warning() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
+            ("HOME", "/h"),
+            (
+                "ARIADNE_DB_PATH",
+                "/h/.local/share/ai-coding/codebase.lance",
+            ),
+        ]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn wait_failed_maps_to_wait_error() {
+        assert_eq!(
+            wait_failed(&std::io::Error::other("boom")),
+            RefreshError::Wait {
+                message: "boom".into()
+            }
+        );
+    }
+
+    #[test]
+    fn exit_result_maps_status() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        assert_eq!(exit_result(ExitStatus::from_raw(0), "t".into()), Ok(()));
+        assert_eq!(
+            exit_result(ExitStatus::from_raw(3 << 8), "t".into()),
+            Err(RefreshError::Exit {
+                code: Some(3),
+                stderr_tail: "t".into()
+            })
+        );
+        assert!(matches!(
+            exit_result(ExitStatus::from_raw(9), String::new()),
+            Err(RefreshError::Exit { code: None, .. })
+        ));
+    }
+
     fn matches_window(r: &Result<RefreshStatus, RefreshError>) -> bool {
         matches!(
             r,
@@ -945,8 +1244,11 @@ mod tests {
             empty.refresh("/r").await,
             Err(RefreshError::Spawn { .. })
         ));
+        let lock = RefreshLock::try_acquire(&unique_lock_path())
+            .expect("io")
+            .expect("free");
         assert!(matches!(
-            run_command(&[], Duration::from_secs(1)).await,
+            run_command(&[], Duration::from_secs(1), &lock).await,
             Err(RefreshError::Spawn { .. })
         ));
     }
@@ -998,6 +1300,14 @@ mod tests {
             .to_string(),
             "could not wait for refresh command: m"
         );
+        assert_eq!(
+            RefreshError::Lock {
+                path: "/x.lock".into(),
+                message: "m".into()
+            }
+            .to_string(),
+            "could not take refresh lock /x.lock: m"
+        );
         assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
         assert_eq!(ceil_secs(Duration::ZERO), 1);
         assert_eq!(ceil_secs(Duration::from_millis(2001)), 3);
@@ -1028,7 +1338,10 @@ mod tests {
             Duration::from_secs(60),
         ));
         assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
-        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Debounced));
+        assert_eq!(
+            refresh_when_not_busy(&r, "/r").await,
+            Ok(RefreshStatus::Debounced)
+        );
     }
 
     #[tokio::test]
@@ -1193,7 +1506,10 @@ mod tests {
         assert_eq!(r.refresh("/a").await, MANUAL);
         std::fs::remove_file(&flag).expect("rm flag");
         write_meta(&meta, &[("/a", "t1")]);
-        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(
+            refresh_when_not_busy(&r, "/a").await,
+            Ok(RefreshStatus::Refreshed)
+        );
     }
 
     #[tokio::test]
@@ -1226,7 +1542,10 @@ mod tests {
         });
         assert_eq!(a, Ok(RefreshStatus::Refreshed));
         assert_eq!(b, Ok(RefreshStatus::Busy));
-        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(
+            refresh_when_not_busy(&r, "/b").await,
+            Ok(RefreshStatus::Refreshed)
+        );
     }
 
     fn heartbeat_script(hb: &Path) -> String {
@@ -1304,7 +1623,10 @@ mod tests {
             Err(RefreshError::Timeout { .. })
         ));
         std::fs::remove_file(&flag).expect("rm flag");
-        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(
+            refresh_when_not_busy(&r, "/b").await,
+            Ok(RefreshStatus::Refreshed)
+        );
     }
 
     #[tokio::test]
@@ -1375,5 +1697,335 @@ mod tests {
             after: Duration::from_secs(1),
         };
         assert_eq!(t.reason(), "timed out");
+        let exit = |code| RefreshError::Exit {
+            code,
+            stderr_tail: String::new(),
+        };
+        assert_eq!(exit(Some(3)).reason(), "exit status 3");
+        assert_eq!(exit(None).reason(), "terminated by signal");
+        let spawn = RefreshError::Spawn {
+            message: "m".into(),
+        };
+        assert_eq!(spawn.reason(), "command could not be started");
+        let wait = RefreshError::Wait {
+            message: "m".into(),
+        };
+        assert_eq!(wait.reason(), "command could not be awaited");
+        let lock = RefreshError::Lock {
+            path: "/l".into(),
+            message: "m".into(),
+        };
+        assert_eq!(lock.reason(), "refresh lock could not be taken");
+    }
+
+    #[test]
+    fn busy_watch_escalates_after_bound() {
+        let w = BusyWatch::new(Duration::from_secs(305));
+        let t0 = Instant::now();
+        assert_eq!(w.note_busy(t0), None);
+        assert_eq!(w.note_busy(t0 + Duration::from_secs(304)), None);
+        assert_eq!(
+            w.note_busy(t0 + Duration::from_secs(306)),
+            Some(Duration::from_secs(306))
+        );
+        assert_eq!(
+            w.note_busy(t0 + Duration::from_secs(400)),
+            Some(Duration::from_secs(400))
+        );
+    }
+
+    #[test]
+    fn busy_watch_clear_resets_streak() {
+        let w = BusyWatch::new(Duration::from_secs(305));
+        let t0 = Instant::now();
+        assert_eq!(w.note_busy(t0), None);
+        w.clear();
+        assert_eq!(w.note_busy(t0 + Duration::from_secs(400)), None);
+        assert_eq!(
+            w.note_busy(t0 + Duration::from_secs(706)),
+            Some(Duration::from_secs(306))
+        );
+    }
+
+    #[test]
+    fn busy_lock_message_text() {
+        assert_eq!(
+            busy_lock_message(Path::new("/d.refresh.lock"), Duration::from_secs(306)),
+            "every refresh attempt for 306s found refresh lock /d.refresh.lock busy; if no index run is active, a leftover process holds it (check: lsof /d.refresh.lock)"
+        );
+    }
+
+    #[test]
+    fn busy_escalate_after_exceeds_max_run() {
+        assert_eq!(
+            BUSY_ESCALATE_AFTER,
+            Duration::from_secs(MAX_TIMEOUT_SECS) + REAP_BOUND
+        );
+    }
+
+    #[test]
+    fn lock_path_for_appends_suffix() {
+        assert_eq!(
+            lock_path_for(Path::new("/db")),
+            PathBuf::from("/db.refresh.lock")
+        );
+        assert_eq!(
+            lock_path_for(Path::new("/a b/c.lance")),
+            PathBuf::from("/a b/c.lance.refresh.lock")
+        );
+    }
+
+    #[test]
+    fn config_lock_path_follows_ariadne_db_path() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "x {repo}"),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.lock_path, PathBuf::from("/db.refresh.lock"));
+        let h = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x {repo}"), ("HOME", "/h")]);
+        assert_eq!(
+            h.lock_path,
+            PathBuf::from("/h/.local/share/ai-coding/codebase.lance.refresh.lock")
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_lock_excludes_second_description() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("lock");
+        let first = RefreshLock::try_acquire(&path).expect("io");
+        assert!(first.is_some());
+        assert!(RefreshLock::try_acquire(&path).expect("io").is_none());
+        drop(first);
+        drop(wait_for_lock(&path, Duration::from_secs(3)).await);
+    }
+
+    /// A refresher config with an explicit lock path and a marker-writing script.
+    fn locked_config(
+        script: &str,
+        timeout: Duration,
+        debounce: Duration,
+        lock_path: &Path,
+    ) -> RefreshConfig {
+        let mut c = config(sh(script), timeout, debounce);
+        c.lock_path = lock_path.to_path_buf();
+        c
+    }
+
+    #[tokio::test]
+    async fn second_refresher_same_lock_is_busy_without_debounce() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("lock");
+        let marker = dir.path().join("marker");
+        let script = format!("echo x >> '{}'; sleep 1", marker.display());
+        let timeout = Duration::from_secs(5);
+        let r1 = CommandRefresher::new(locked_config(&script, timeout, Duration::ZERO, &lock));
+        let r2 = CommandRefresher::new(locked_config(
+            &script,
+            timeout,
+            Duration::from_secs(60),
+            &lock,
+        ));
+        let (a, b) = tokio::join!(r1.refresh("/a"), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r2.refresh("/a").await
+        });
+        assert_eq!(a, Ok(RefreshStatus::Refreshed));
+        assert_eq!(b, Ok(RefreshStatus::Busy));
+        let lines = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(lines.lines().count(), 1);
+        // a recorded debounce would give Debounced, a recorded backoff BackedOff
+        assert_eq!(
+            refresh_when_not_busy(&r2, "/a").await,
+            Ok(RefreshStatus::Refreshed)
+        );
+        let lines = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(lines.lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn external_flock_holder_makes_refresh_busy() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("lock");
+        let marker = dir.path().join("marker");
+        let holder = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock)
+            .expect("open");
+        flock(&holder, FlockOperation::NonBlockingLockExclusive).expect("flock");
+        let script = format!("echo x >> '{}'", marker.display());
+        let r = CommandRefresher::new(locked_config(
+            &script,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            &lock,
+        ));
+        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Busy));
+        assert!(!marker.exists());
+        drop(holder);
+        assert_eq!(
+            refresh_when_not_busy(&r, "/a").await,
+            Ok(RefreshStatus::Refreshed)
+        );
+        let lines = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(lines.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn lock_open_failure_fails_closed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("missing").join("x.refresh.lock");
+        let marker = dir.path().join("marker");
+        let script = format!("echo x >> '{}'", marker.display());
+        let r = CommandRefresher::new(locked_config(
+            &script,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            &lock,
+        ));
+        match r.refresh("/a").await {
+            Err(RefreshError::Lock { path, .. }) => assert_eq!(path, lock),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(!marker.exists());
+        assert!(matches_window(&r.refresh("/a").await));
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn timeout_releases_cross_process_lock() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("lock");
+        let r = CommandRefresher::new(locked_config(
+            "sleep 30",
+            Duration::from_secs(1),
+            Duration::ZERO,
+            &lock,
+        ));
+        assert!(matches!(
+            r.refresh("/a").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        drop(wait_for_lock(&lock, Duration::from_secs(3)).await);
+    }
+
+    /// Hermetic stand-in for "ariadne was SIGKILLed mid-refresh": the child
+    /// outlives every ariadne-side handle and must still hold the lock. The
+    /// real case is live check L2.
+    #[tokio::test]
+    async fn orphaned_child_keeps_lock_after_parent_handles_close() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("lock");
+        let lock = RefreshLock::try_acquire(&path).expect("io").expect("free");
+        let mut child = {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c")
+                .arg("sleep 2")
+                .stdin(lock.child_stdin().expect("dup"));
+            cmd.spawn().expect("spawn")
+        };
+        drop(lock);
+        let r = CommandRefresher::new(locked_config(
+            "exit 0",
+            Duration::from_secs(5),
+            Duration::ZERO,
+            &path,
+        ));
+        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Busy));
+        tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("join")
+            .expect("wait");
+        assert_eq!(
+            refresh_when_not_busy(&r, "/a").await,
+            Ok(RefreshStatus::Refreshed)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_child_holds_lock_via_stdin() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("lock");
+        let flag = dir.path().join("flag");
+        std::fs::write(&flag, "").expect("flag");
+        // sh gives `&` jobs /dev/null as stdin, so the holder keeps the lock
+        // through fd 3, a dup of fd 0
+        let script = format!(
+            "if [ -e '{}' ]; then exec 3<&0; sleep 3 >/dev/null 2>&1 & fi; exit 0",
+            flag.display()
+        );
+        let r = CommandRefresher::new(locked_config(
+            &script,
+            Duration::from_secs(10),
+            Duration::ZERO,
+            &lock,
+        ));
+        let start = Instant::now();
+        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Refreshed));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Busy));
+        // removing the flag only stops later runs from starting a new holder;
+        // it does not affect the running sleeper, which ends by itself
+        std::fs::remove_file(&flag).expect("rm flag");
+        drop(wait_for_lock(&lock, Duration::from_secs(10)).await);
+        assert_eq!(
+            refresh_when_not_busy(&r, "/b").await,
+            Ok(RefreshStatus::Refreshed)
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_lock_holding_grandchild() {
+        let dir = tempfile::tempdir().expect("dir");
+        let lock = dir.path().join("lock");
+        let script = "exec 3<&0; (while :; do sleep 0.2; done) >/dev/null 2>&1 & sleep 30";
+        let r = CommandRefresher::new(locked_config(
+            script,
+            Duration::from_secs(2),
+            Duration::ZERO,
+            &lock,
+        ));
+        assert!(matches!(
+            r.refresh("/a").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        drop(wait_for_lock(&lock, Duration::from_secs(3)).await);
+    }
+
+    #[tokio::test]
+    async fn dropped_refresh_releases_lock() {
+        let dir = tempfile::tempdir().expect("dir");
+        let hb = dir.path().join("hb");
+        let lock = dir.path().join("lock");
+        let r = std::sync::Arc::new(CommandRefresher::new(locked_config(
+            &heartbeat_script(&hb),
+            Duration::from_secs(30),
+            Duration::ZERO,
+            &lock,
+        )));
+        let task = {
+            let r = r.clone();
+            tokio::spawn(async move { r.refresh("/r").await })
+        };
+        wait_for_heartbeat(&hb).await;
+        task.abort();
+        assert!(task.await.is_err());
+        drop(wait_for_lock(&lock, Duration::from_secs(3)).await);
+    }
+
+    #[tokio::test]
+    async fn refresh_child_stdin_is_readable() {
+        // only proves stdin is open and readable, not closed or write-only;
+        // /dev/null would pass too. Lock inheritance itself is proven by
+        // `refresh_child_holds_lock_via_stdin`.
+        let r = CommandRefresher::new(config(
+            sh("cat >/dev/null || exit 4; exit 0"),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Refreshed));
     }
 }

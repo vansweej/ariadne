@@ -55,13 +55,16 @@ prefix only and should fall back to grep. The repo label is `(global)` when no
 | `ARIADNE_EMBED_MODEL` | `nomic-embed-text` |
 | `ARIADNE_OLLAMA_URL` | `http://127.0.0.1:11434` |
 | `ARIADNE_EMBED_TIMEOUT_SECS` | `60` |
-| `ARIADNE_REFRESH_CMD` | empty (no refresh); whitespace-split, no shell (`sh -c '...'` is not supported); `{repo}` placeholder, repo appended if absent; for `index-codebase` the repo must be the first positional (`index-codebase {repo} --ttl 3650`), otherwise refresh is disabled; renamed wrappers only get a warning; `--force` disables refresh (forced runs are manual-only); a `--db-path` different from `ARIADNE_DB_PATH` triggers a warning |
+| `ARIADNE_REFRESH_CMD` | empty (no refresh); whitespace-split, no shell (`sh -c '...'` is not supported); `{repo}` placeholder, repo appended if absent; for `index-codebase` the repo must be the first positional (`index-codebase {repo} --ttl 3650`), otherwise refresh is disabled; renamed wrappers only get a warning; `--force` disables refresh (forced runs are manual-only); a `--db-path` different from `ARIADNE_DB_PATH` triggers a warning; `--db-path=VALUE` (ignored by the indexer), or no `--db-path` while `ARIADNE_DB_PATH` is non-default, also triggers a warning |
 | `ARIADNE_REFRESH_TIMEOUT_SECS` | `30` (1..=300); on expiry the whole process group is SIGKILLed and reaped; refresh for that repo is then paused until that repo's `lastIndexedAt` in `<db>.meta.json` changes (a completed index run of that repo) or ariadne restarts |
 | `ARIADNE_REFRESH_DEBOUNCE_SECS` | `30`; `0` disables |
 | `ARIADNE_REFRESH_BACKOFF_SECS` | `600` (1..=86400); per-repo pause after a failed (non-timeout) refresh; in memory |
 
 Empty values count as unset. Invalid refresh values fall back to the default with a
 warning on stderr.
+
+Refresh lock: `<ARIADNE_DB_PATH or default>.refresh.lock`, created on the first refresh
+and never deleted (safe to leave in place).
 
 ## Refresh safety
 
@@ -71,9 +74,32 @@ existing index if the refresh did not succeed.
 
 - **Timeout.** The command runs in its own process group (Unix only). On timeout the
   whole group is SIGKILLed and the leader is reaped before the next refresh can start,
-  so no orphaned indexer keeps writing.
-- **Single runner.** Refreshes are serialised with `try_lock`: a search that finds
-  another refresh running skips its own and is logged on stderr only. It never waits.
+  so a timed-out or cancelled run leaves no indexer behind. If ariadne itself is killed
+  (SIGKILL), the indexer keeps running, but it keeps holding the refresh lock, so no
+  second refresh starts until it exits.
+- **Single runner, across processes.** Every MCP client starts its own ariadne process.
+  A refresh first takes an in-process lock, then an exclusive non-blocking `flock` on
+  `<db>.refresh.lock`. There is one lock per db, covering all repos, because every index
+  run rewrites the global meta file and runs the global dead-repo purge. If either lock
+  is held, the search skips its refresh and never waits. This is logged on stderr as
+  `busy`; there is no note, and no debounce or pause is recorded. If the lock stays busy
+  for longer than any run may take (timeout maximum plus reap bound, 305 s), stderr also
+  logs `every refresh attempt for <n>s found refresh lock <path> busy; if no index run is
+  active, a leftover process holds it (check: lsof <path>)`.
+- **The lock goes with the indexer.** The refresh command gets the lock file as its
+  stdin; it never reads it. So the lock stays held while the indexer runs, or while any
+  descendant that kept that fd runs. A timeout kill of the process group releases it.
+  Kill a leftover holder to unblock refreshes.
+- **Fail closed.** If the lock file cannot be opened or locked for any reason other than
+  "busy", the command is not started. The reply carries
+  `failed (refresh lock could not be taken)`, and the repo is paused for
+  `ARIADNE_REFRESH_BACKOFF_SECS`.
+- **Not covered yet.** Manual `index-codebase` runs, scheduled index runs, and the legacy
+  `codebase-retrieval` tool (which refreshes by default) do not take this lock until the
+  ai-coding side does. Do not run them while ariadne refresh is enabled. `flock` is not
+  reliable on NFS; keep the db on a local disk.
+- **Stderr tail.** If a background descendant keeps the stderr pipe open, the logged
+  stderr tail is empty after a 1 s grace.
 - **Pauses.** A failed (non-timeout) refresh pauses that repo for
   `ARIADNE_REFRESH_BACKOFF_SECS`. A timeout pauses it until that repo's own
   `lastIndexedAt` in `<db>.meta.json` changes, or ariadne restarts; index runs of other
@@ -81,7 +107,8 @@ existing index if the refresh did not succeed.
   so retrying would only repeat the stall.
 - **Meta path.** The meta file is `<ARIADNE_DB_PATH or default>.meta.json`. If the
   refresh template passes a different `--db-path`, a manual run cannot clear a timeout
-  pause before restart; ariadne warns about this at startup.
+  pause before restart; ariadne warns about this at startup. The refresh lock is derived
+  from the same db path, so a template `--db-path` that differs is not protected by it.
 - **Notes.** The reply starts with one of these lines (`{cmd}` is the configured
   refresh command rendered for the repo; with the recommended configuration it reads
   `index-codebase <repo> --ttl 3650`):
@@ -109,7 +136,10 @@ existing index if the refresh did not succeed.
 
 ## Single-writer rule
 
-Exactly one process (the indexer) writes the store; Ariadne only reads it.
+The indexer is the only writer of the store; Ariadne's own code only reads it. With
+`ARIADNE_REFRESH_CMD` set, Ariadne starts the indexer under the cross-process refresh
+lock. Manual, scheduled and legacy (`codebase-retrieval`) index runs are other writers,
+and that lock does not cover them yet.
 
 ## Development
 
@@ -124,6 +154,7 @@ time.
 - M1: read-only MCP server (`search`, `status`). Done.
 - M2: home-manager wiring. Done.
 - M3: safe index refresh (kill-on-timeout, backoff, hint). Done.
+- M3.1: cross-process refresh lock. Done.
 - M4: move the Bun indexer into this repo with its own XDG store and manifest.
 - M5: Nix packaging of the indexer.
 - M6: retire the agora `codebase-retrieval` tool and home-manager wrappers.

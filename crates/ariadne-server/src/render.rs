@@ -271,6 +271,21 @@ mod tests {
     }
 
     #[test]
+    fn refresh_note_lock_text() {
+        let r = Err(RefreshError::Lock {
+            path: "/l".into(),
+            message: "m".into(),
+        });
+        assert_eq!(
+            note(&r),
+            Some(
+                "NOTE: index refresh for /r failed (refresh lock could not be taken); results below come from the existing index and may be stale. To update it, run: index-codebase /r --ttl 3650"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
     fn refresh_note_window_text() {
         let r = Ok(RefreshStatus::BackedOff {
             until: BackoffUntil::Window {
