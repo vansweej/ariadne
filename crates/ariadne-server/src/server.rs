@@ -14,8 +14,8 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::refresh::{ceil_secs, BackoffUntil, RefreshStatus, Refresher};
-use crate::render::{no_index_message, render_hits};
+use crate::refresh::{ceil_secs, BackoffUntil, RefreshError, RefreshStatus, Refresher};
+use crate::render::{default_hint_command, no_index_message, refresh_note, render_hits, with_note};
 
 /// Arguments of the `search` tool.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -49,6 +49,26 @@ fn internal(e: &StoreError) -> rmcp::ErrorData {
     rmcp::ErrorData::internal_error(e.to_string(), None)
 }
 
+fn log_refresh(repo: &str, result: &Result<RefreshStatus, RefreshError>) {
+    match result {
+        Ok(RefreshStatus::Refreshed) => {}
+        Ok(RefreshStatus::Debounced) => {
+            eprintln!("ariadne: refresh skipped for {repo}: debounced");
+        }
+        Ok(RefreshStatus::Busy) => eprintln!("ariadne: refresh skipped for {repo}: busy"),
+        Ok(RefreshStatus::BackedOff {
+            until: BackoffUntil::Window { remaining },
+        }) => eprintln!(
+            "ariadne: refresh skipped for {repo}: backing off for {}s",
+            ceil_secs(*remaining)
+        ),
+        Ok(RefreshStatus::BackedOff {
+            until: BackoffUntil::ManualIndex,
+        }) => eprintln!("ariadne: refresh skipped for {repo}: paused until a manual index run"),
+        Err(e) => eprintln!("ariadne: refresh failed for {repo}: {e}"),
+    }
+}
+
 fn text(body: String) -> CallToolResult {
     CallToolResult::success(vec![Content::text(body)])
 }
@@ -74,7 +94,7 @@ impl AriadneServer {
     }
 
     #[tool(
-        description = "Semantic search over an indexed codebase. Returns markdown blocks; a reply starting with NO_INDEX: means the repo is not indexed."
+        description = "Semantic search over an indexed codebase. Returns markdown blocks; a reply starting with NO_INDEX: means the repo is not indexed. A reply may start with a NOTE: line when the index refresh failed or is paused; results then come from the existing index."
     )]
     async fn search(
         &self,
@@ -91,35 +111,21 @@ impl AriadneServer {
             return Ok(text(no_index_message(&label)));
         };
         let repo = args.workspace.as_ref().map(|_| label.as_str());
+        let mut note: Option<String> = None;
         if let Some(repo) = repo {
             if !reader.has_repo(repo).await.map_err(|e| internal(&e))? {
                 return Ok(text(no_index_message(&label)));
             }
             if args.refresh != Some(false) {
-                match self.refresher.refresh(repo).await {
-                    Ok(RefreshStatus::Refreshed) => {}
-                    Ok(RefreshStatus::Debounced) => {
-                        eprintln!("ariadne: refresh skipped for {repo}: debounced");
-                    }
-                    Ok(RefreshStatus::Busy) => {
-                        eprintln!("ariadne: refresh skipped for {repo}: busy");
-                    }
-                    Ok(RefreshStatus::BackedOff {
-                        until: BackoffUntil::Window { remaining },
-                    }) => {
-                        eprintln!(
-                            "ariadne: refresh skipped for {repo}: backing off for {}s",
-                            ceil_secs(remaining)
-                        );
-                    }
-                    Ok(RefreshStatus::BackedOff {
-                        until: BackoffUntil::ManualIndex,
-                    }) => {
-                        eprintln!(
-                            "ariadne: refresh skipped for {repo}: paused until a manual index run"
-                        );
-                    }
-                    Err(e) => eprintln!("ariadne: refresh failed for {repo}: {e}"),
+                let result = self.refresher.refresh(repo).await;
+                log_refresh(repo, &result);
+                let cmd = self
+                    .refresher
+                    .hint_command(repo)
+                    .unwrap_or_else(|| default_hint_command(repo));
+                note = refresh_note(repo, &result, &cmd);
+                if note.is_some() {
+                    eprintln!("ariadne: hint: {cmd}");
                 }
             }
         }
@@ -139,7 +145,7 @@ impl AriadneServer {
             .search(vector, repo, limit)
             .await
             .map_err(|e| internal(&e))?;
-        Ok(text(render_hits(&hits)))
+        Ok(text(with_note(note.as_deref(), render_hits(&hits))))
     }
 
     #[tool(
@@ -185,7 +191,8 @@ impl ServerHandler for AriadneServer {
         let instructions = format!(
             "Codebase semantic search (tools: {}). `search` returns markdown blocks; a reply \
              starting with `NO_INDEX:` means the repository is not indexed, so fall back to \
-             grep. `status` returns JSON.",
+             grep. A leading `NOTE:` line means the index refresh failed or is paused; the hits \
+             come from the existing index. `status` returns JSON.",
             names.join(", ")
         );
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
@@ -213,6 +220,7 @@ mod tests {
     struct RecordingRefresher {
         calls: AtomicUsize,
         outcome: Outcome,
+        hint: Option<String>,
     }
 
     #[async_trait::async_trait]
@@ -220,6 +228,10 @@ mod tests {
         async fn refresh(&self, _repo: &str) -> Outcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.outcome.clone()
+        }
+
+        fn hint_command(&self, _repo: &str) -> Option<String> {
+            self.hint.clone()
         }
     }
 
@@ -299,6 +311,10 @@ mod tests {
     }
 
     async fn fixture(count: u8, outcome: Outcome) -> Fixture {
+        fixture_hint(count, outcome, None).await
+    }
+
+    async fn fixture_hint(count: u8, outcome: Outcome, hint: Option<&str>) -> Fixture {
         let db = tempfile::tempdir().expect("db");
         let repo_dir = tempfile::tempdir().expect("repo");
         let repo = repo_dir
@@ -315,6 +331,7 @@ mod tests {
         let refresher = Arc::new(RecordingRefresher {
             calls: AtomicUsize::new(0),
             outcome,
+            hint: hint.map(str::to_string),
         });
         let server = AriadneServer::new(
             Some(Arc::new(reader)),
@@ -409,8 +426,106 @@ mod tests {
         )
         .await;
         let out = run(&f.server, args("q", Some(&f.repo))).await;
-        assert!(out.starts_with("### [1] "));
+        assert!(out.starts_with("NOTE: "));
+        assert!(out.contains("\n\n### [1] "));
         assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn timeout() -> Outcome {
+        Err(RefreshError::Timeout {
+            after: std::time::Duration::from_secs(30),
+        })
+    }
+
+    #[tokio::test]
+    async fn search_refresh_timeout_prepends_note() {
+        let f = fixture(2, timeout()).await;
+        let out = run(&f.server, args("q", Some(&f.repo))).await;
+        assert!(out.starts_with(&format!(
+            "NOTE: index refresh for {} timed out after 30s",
+            f.repo
+        )));
+        let first = out.lines().next().expect("first line");
+        assert!(first.ends_with(&format!(
+            "To update it, run: {}",
+            default_hint_command(&f.repo)
+        )));
+        assert!(out.contains("\n\n### [1] "));
+    }
+
+    #[tokio::test]
+    async fn search_note_uses_configured_hint() {
+        let f = fixture_hint(2, timeout(), Some("idx /r --db-path /d")).await;
+        let out = run(&f.server, args("q", Some(&f.repo))).await;
+        assert!(out
+            .lines()
+            .next()
+            .is_some_and(|l| l.ends_with("To update it, run: idx /r --db-path /d")));
+    }
+
+    #[tokio::test]
+    async fn search_refresh_window_backoff_prepends_note() {
+        let f = fixture(
+            2,
+            Ok(RefreshStatus::BackedOff {
+                until: BackoffUntil::Window {
+                    remaining: std::time::Duration::from_secs(5),
+                },
+            }),
+        )
+        .await;
+        let out = run(&f.server, args("q", Some(&f.repo))).await;
+        assert!(out.contains("is paused for 5s after a failed refresh"));
+        assert!(out.contains("\n\n### [1] "));
+    }
+
+    #[tokio::test]
+    async fn search_refresh_sticky_backoff_prepends_note() {
+        let f = fixture(
+            2,
+            Ok(RefreshStatus::BackedOff {
+                until: BackoffUntil::ManualIndex,
+            }),
+        )
+        .await;
+        let out = run(&f.server, args("q", Some(&f.repo))).await;
+        assert!(out.contains("(the last refresh timed out)"));
+        assert!(out.contains("\n\n### [1] "));
+    }
+
+    #[tokio::test]
+    async fn search_refresh_busy_has_no_note() {
+        let f = fixture(2, Ok(RefreshStatus::Busy)).await;
+        let out = run(&f.server, args("q", Some(&f.repo))).await;
+        assert!(out.starts_with("### [1] "));
+    }
+
+    #[tokio::test]
+    async fn search_refresh_ok_has_no_note() {
+        let f = fixture(2, refreshed()).await;
+        let out = run(&f.server, args("q", Some(&f.repo))).await;
+        assert!(out.starts_with("### [1] "));
+    }
+
+    #[tokio::test]
+    async fn search_cold_repo_never_has_note() {
+        let f = fixture(2, timeout()).await;
+        let other = tempfile::tempdir().expect("other");
+        let raw = other.path().to_string_lossy().to_string();
+        let out = run(&f.server, args("q", Some(&raw))).await;
+        assert!(out.starts_with("NO_INDEX:"));
+        assert!(!out.contains("NOTE:"));
+        assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn search_refresh_false_has_no_note() {
+        let f = fixture(2, timeout()).await;
+        let mut a = args("q", Some(&f.repo));
+        a.refresh = Some(false);
+        let out = run(&f.server, a).await;
+        assert!(!out.contains("NOTE:"));
+        assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -430,7 +545,7 @@ mod tests {
         for status in skips {
             let f = fixture(2, Ok(status)).await;
             let out = run(&f.server, args("q", Some(&f.repo))).await;
-            assert!(out.starts_with("### [1] "), "{status:?}");
+            assert!(out.contains("### [1] "), "{status:?}");
             assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
         }
     }
@@ -515,6 +630,12 @@ mod tests {
         assert!(v["dim"].is_null());
         assert_eq!(v["repos"], serde_json::json!([]));
         assert_eq!(v["db_path"], "/none");
+    }
+
+    #[test]
+    fn get_info_mentions_note() {
+        let info = storeless().get_info();
+        assert!(info.instructions.is_some_and(|s| s.contains("NOTE:")));
     }
 
     #[test]

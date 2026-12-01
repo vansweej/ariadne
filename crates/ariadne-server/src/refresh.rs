@@ -16,6 +16,8 @@ use rustix::io::Errno;
 use rustix::process::{kill_process_group, Pid, Signal};
 use tokio::io::AsyncReadExt;
 
+use crate::render::shell_quote;
+
 /// Default refresh timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Largest accepted refresh timeout in seconds.
@@ -93,6 +95,21 @@ pub enum RefreshError {
     },
 }
 
+impl RefreshError {
+    /// Short phrase for a user-facing notice; the stderr tail is not included.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Timeout { .. } => "timed out".to_string(),
+            Self::Exit {
+                code: Some(code), ..
+            } => format!("exit status {code}"),
+            Self::Exit { code: None, .. } => "terminated by signal".to_string(),
+            Self::Spawn { .. } => "command could not be started".to_string(),
+            Self::Wait { .. } => "command could not be awaited".to_string(),
+        }
+    }
+}
+
 /// Whole seconds in `d`, rounded up, at least 1.
 pub fn ceil_secs(d: Duration) -> u64 {
     (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
@@ -103,6 +120,11 @@ pub fn ceil_secs(d: Duration) -> u64 {
 pub trait Refresher: Send + Sync {
     /// Refresh `repo`, or report why it was skipped or failed.
     async fn refresh(&self, repo: &str) -> Result<RefreshStatus, RefreshError>;
+
+    /// The command that rebuilds the index of `repo` by hand, when known.
+    fn hint_command(&self, _repo: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Refresher that does nothing.
@@ -584,6 +606,16 @@ async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshEr
 
 #[async_trait]
 impl Refresher for CommandRefresher {
+    fn hint_command(&self, repo: &str) -> Option<String> {
+        let argv = build_argv(&self.argv, repo);
+        Some(
+            argv.iter()
+                .map(|t| shell_quote(t))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
     async fn refresh(&self, repo: &str) -> Result<RefreshStatus, RefreshError> {
         let current = if self.backoff.is_sticky(repo) {
             self.repo_last_indexed(repo).await
@@ -1304,5 +1336,44 @@ mod tests {
         let start = Instant::now();
         assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn hint_command_renders_configured_argv() {
+        let r = CommandRefresher::new(config(
+            argv_of(&[
+                "index-codebase",
+                "{repo}",
+                "--db-path",
+                "/tmp/x y",
+                "--ttl",
+                "3650",
+            ]),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert_eq!(
+            r.hint_command("/r"),
+            Some("index-codebase /r --db-path '/tmp/x y' --ttl 3650".to_string())
+        );
+    }
+
+    #[test]
+    fn hint_command_appends_repo_like_build_argv() {
+        let r = CommandRefresher::new(config(
+            argv_of(&["idx", "--quiet"]),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert_eq!(r.hint_command("/r"), Some("idx --quiet /r".to_string()));
+        assert_eq!(NoRefresh.hint_command("/r"), None);
+    }
+
+    #[test]
+    fn reason_names_each_failure() {
+        let t = RefreshError::Timeout {
+            after: Duration::from_secs(1),
+        };
+        assert_eq!(t.reason(), "timed out");
     }
 }
