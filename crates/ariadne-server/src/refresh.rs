@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ariadne_store::config::StoreConfig;
+use ariadne_store::config::{legacy_db_path, StoreConfig};
 use async_trait::async_trait;
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
@@ -314,6 +314,21 @@ impl RefreshConfig {
             if Path::new(v) != db_path {
                 warnings.push(format!(
                     "ARIADNE_REFRESH_CMD passes --db-path {v:?} but ariadne reads {db_path:?}; a manual index run cannot clear a timeout pause before restart"
+                ));
+            }
+        }
+        if let Some(tok) = argv.iter().find(|a| a.starts_with("--db-path=")) {
+            warnings.push(format!(
+                "ARIADNE_REFRESH_CMD passes {tok:?}, but index-codebase only accepts the split form --db-path VALUE; it would ignore it and write its default db"
+            ));
+        } else if !argv.iter().any(|a| a == "--db-path") {
+            let default = legacy_db_path(get_env);
+            if db_path != default {
+                warnings.push(format!(
+                    "ARIADNE_REFRESH_CMD has no --db-path but ariadne reads {}; index-codebase would write its default {} instead (add --db-path {})",
+                    db_path.display(),
+                    default.display(),
+                    db_path.display()
                 ));
             }
         }
@@ -664,6 +679,25 @@ async fn read_tail(reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
     }
 }
 
+/// The error for a failed `wait` on the refresh child.
+fn wait_failed(e: &std::io::Error) -> RefreshError {
+    RefreshError::Wait {
+        message: e.to_string(),
+    }
+}
+
+/// Map the child's exit status to a result; a failure carries the stderr tail.
+fn exit_result(status: std::process::ExitStatus, stderr_tail: String) -> Result<(), RefreshError> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(RefreshError::Exit {
+            code: status.code(),
+            stderr_tail,
+        })
+    }
+}
+
 /// Run `argv` with the lock as its stdin.
 ///
 /// The child's fd 0 shares the lock's open file description: the lock stays
@@ -713,22 +747,12 @@ async fn run_command(
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
             guard.disarm();
-            let tail = read_tail(reader).await;
-            if status.success() {
-                Ok(())
-            } else {
-                Err(RefreshError::Exit {
-                    code: status.code(),
-                    stderr_tail: tail,
-                })
-            }
+            exit_result(status, read_tail(reader).await)
         }
         Ok(Err(e)) => {
             guard.fire();
             reader.abort();
-            Err(RefreshError::Wait {
-                message: e.to_string(),
-            })
+            Err(wait_failed(&e))
         }
         Err(_) => {
             // the leader is still unreaped, so its pid cannot have been reused
@@ -1091,6 +1115,79 @@ mod tests {
             ("ARIADNE_DB_PATH", "/db"),
         ]);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn config_warns_db_path_equals_form_ignored() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --db-path=/db --ttl 3650",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--db-path="));
+    }
+
+    #[test]
+    fn config_warns_custom_db_path_without_flag() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("has no --db-path"));
+    }
+
+    #[test]
+    fn config_default_db_path_without_flag_no_warning() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
+            ("HOME", "/h"),
+        ]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn config_explicit_default_db_path_without_flag_no_warning() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
+            ("HOME", "/h"),
+            (
+                "ARIADNE_DB_PATH",
+                "/h/.local/share/ai-coding/codebase.lance",
+            ),
+        ]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn wait_failed_maps_to_wait_error() {
+        assert_eq!(
+            wait_failed(&std::io::Error::other("boom")),
+            RefreshError::Wait {
+                message: "boom".into()
+            }
+        );
+    }
+
+    #[test]
+    fn exit_result_maps_status() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        assert_eq!(exit_result(ExitStatus::from_raw(0), "t".into()), Ok(()));
+        assert_eq!(
+            exit_result(ExitStatus::from_raw(3 << 8), "t".into()),
+            Err(RefreshError::Exit {
+                code: Some(3),
+                stderr_tail: "t".into()
+            })
+        );
+        assert!(matches!(
+            exit_result(ExitStatus::from_raw(9), String::new()),
+            Err(RefreshError::Exit { code: None, .. })
+        ));
     }
 
     fn matches_window(r: &Result<RefreshStatus, RefreshError>) -> bool {
