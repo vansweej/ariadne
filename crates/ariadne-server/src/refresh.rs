@@ -24,11 +24,79 @@ pub const MAX_BACKOFF_SECS: u64 = 86_400;
 /// Stand-in for the repo path while validating a command template.
 const SENTINEL: &str = "<ariadne-repo>";
 
+/// Why a refresh did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackoffUntil {
+    /// Paused for a fixed window after a failed refresh.
+    Window {
+        /// Time left in the window.
+        remaining: Duration,
+    },
+    /// Paused after a timeout until that repo is indexed again or ariadne restarts.
+    ManualIndex,
+}
+
+/// Outcome of a refresh call that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshStatus {
+    /// The refresh command ran and succeeded.
+    Refreshed,
+    /// Skipped: the repo was refreshed within the debounce window.
+    Debounced,
+    /// Skipped: another refresh is running.
+    Busy,
+    /// Skipped: refresh for this repo is paused.
+    BackedOff {
+        /// How long the pause lasts.
+        until: BackoffUntil,
+    },
+}
+
+fn exit_label(code: &Option<i32>) -> String {
+    code.map_or_else(|| "signal".to_string(), |c| format!("status {c}"))
+}
+
+/// Why a refresh failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RefreshError {
+    /// The command did not finish in time and was stopped.
+    #[error("timed out after {}s and was stopped", .after.as_secs())]
+    Timeout {
+        /// The timeout that expired.
+        after: Duration,
+    },
+    /// The command exited unsuccessfully.
+    #[error("exited with {}: {stderr_tail}", exit_label(.code))]
+    Exit {
+        /// Exit code, `None` when killed by a signal.
+        code: Option<i32>,
+        /// Last part of the command's stderr.
+        stderr_tail: String,
+    },
+    /// The command could not be started.
+    #[error("could not start refresh command: {message}")]
+    Spawn {
+        /// Operating-system error text.
+        message: String,
+    },
+    /// Waiting for the command failed.
+    #[error("could not wait for refresh command: {message}")]
+    Wait {
+        /// Operating-system error text.
+        message: String,
+    },
+}
+
+/// Whole seconds in `d`, rounded up, at least 1.
+pub fn ceil_secs(d: Duration) -> u64 {
+    (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
+}
+
 /// Refreshes the index of one repository.
 #[async_trait]
 pub trait Refresher: Send + Sync {
-    /// Refresh `repo`; the error text is for logging only.
-    async fn refresh(&self, repo: &str) -> Result<(), String>;
+    /// Refresh `repo`, or report why it was skipped or failed.
+    async fn refresh(&self, repo: &str) -> Result<RefreshStatus, RefreshError>;
 }
 
 /// Refresher that does nothing.
@@ -36,8 +104,8 @@ pub struct NoRefresh;
 
 #[async_trait]
 impl Refresher for NoRefresh {
-    async fn refresh(&self, _repo: &str) -> Result<(), String> {
-        Ok(())
+    async fn refresh(&self, _repo: &str) -> Result<RefreshStatus, RefreshError> {
+        Ok(RefreshStatus::Refreshed)
     }
 }
 
@@ -257,11 +325,111 @@ impl Debouncer {
     }
 }
 
+/// Parse `repos[repo].lastIndexedAt` out of the indexer's `meta.json`.
+///
+/// Mirrors `GlobalMeta` / `RepoMeta` in `index-codebase.ts:129-138`. Any
+/// problem (bad JSON, missing repo, wrong type) gives `None`.
+pub fn last_indexed_at(meta_json: &[u8], repo: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(meta_json).ok()?;
+    v.get("repos")?
+        .get(repo)?
+        .get("lastIndexedAt")?
+        .as_str()
+        .map(str::to_string)
+}
+
+enum Entry {
+    Until(Instant),
+    Sticky(Option<String>),
+}
+
+/// Per-repo pause after a failed refresh.
+///
+/// A window entry expires on its own; a sticky entry (after a timeout) clears
+/// only when the repo's `lastIndexedAt` changes. State is in memory only.
+pub struct Backoff {
+    window: Duration,
+    entries: Mutex<HashMap<String, Entry>>,
+}
+
+impl Backoff {
+    /// Create a backoff with the given window length.
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// True when `repo` has a sticky (timeout) pause.
+    pub fn is_sticky(&self, repo: &str) -> bool {
+        self.entries
+            .lock()
+            .is_ok_and(|m| matches!(m.get(repo), Some(Entry::Sticky(_))))
+    }
+
+    /// The active pause for `repo`, if any.
+    ///
+    /// `last_indexed` is the repo's current `lastIndexedAt`; it is only
+    /// consulted for sticky entries. Expired or cleared entries are removed.
+    pub fn check(
+        &self,
+        repo: &str,
+        now: Instant,
+        last_indexed: Option<&str>,
+    ) -> Option<BackoffUntil> {
+        let Ok(mut m) = self.entries.lock() else {
+            return None;
+        };
+        let (active, drop_entry) = match m.get(repo) {
+            None => return None,
+            Some(Entry::Until(until)) if now < *until => (
+                Some(BackoffUntil::Window {
+                    remaining: *until - now,
+                }),
+                false,
+            ),
+            Some(Entry::Until(_)) => (None, true),
+            Some(Entry::Sticky(recorded)) => match last_indexed {
+                Some(current) if recorded.as_deref() != Some(current) => (None, true),
+                _ => (Some(BackoffUntil::ManualIndex), false),
+            },
+        };
+        if drop_entry {
+            m.remove(repo);
+        }
+        active
+    }
+
+    /// Pause `repo` for the configured window starting at `now`.
+    pub fn trip_window(&self, repo: &str, now: Instant) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(repo.to_string(), Entry::Until(now + self.window));
+        }
+    }
+
+    /// Pause `repo` until its `lastIndexedAt` differs from `last_indexed`.
+    pub fn trip_sticky(&self, repo: &str, last_indexed: Option<String>) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(repo.to_string(), Entry::Sticky(last_indexed));
+        }
+    }
+
+    /// Remove any pause for `repo`.
+    pub fn clear(&self, repo: &str) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.remove(repo);
+        }
+    }
+}
+
 /// Refresher that runs an external command.
 pub struct CommandRefresher {
     argv: Vec<String>,
     timeout: Duration,
     debounce: Debouncer,
+    backoff: Backoff,
+    meta_path: PathBuf,
     lock: tokio::sync::Mutex<()>,
 }
 
@@ -272,40 +440,84 @@ impl CommandRefresher {
             argv: config.argv,
             timeout: config.timeout,
             debounce: Debouncer::new(config.debounce),
+            backoff: Backoff::new(config.backoff),
+            meta_path: config.meta_path,
             lock: tokio::sync::Mutex::new(()),
         }
     }
+
+    async fn repo_last_indexed(&self, repo: &str) -> Option<String> {
+        let bytes = tokio::fs::read(&self.meta_path).await.ok()?;
+        last_indexed_at(&bytes, repo)
+    }
+}
+
+async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshError> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(RefreshError::Spawn {
+            message: "empty refresh command".to_string(),
+        });
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(timeout, cmd.output()).await {
+        Err(_) => return Err(RefreshError::Timeout { after: timeout }),
+        Ok(Err(e)) => {
+            return Err(RefreshError::Spawn {
+                message: e.to_string(),
+            })
+        }
+        Ok(Ok(output)) => output,
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let chars: Vec<char> = stderr.chars().collect();
+    let start = chars.len().saturating_sub(500);
+    Err(RefreshError::Exit {
+        code: output.status.code(),
+        stderr_tail: chars[start..].iter().collect(),
+    })
 }
 
 #[async_trait]
 impl Refresher for CommandRefresher {
-    async fn refresh(&self, repo: &str) -> Result<(), String> {
+    async fn refresh(&self, repo: &str) -> Result<RefreshStatus, RefreshError> {
+        let current = if self.backoff.is_sticky(repo) {
+            self.repo_last_indexed(repo).await
+        } else {
+            None
+        };
+        if let Some(until) = self.backoff.check(repo, Instant::now(), current.as_deref()) {
+            return Ok(RefreshStatus::BackedOff { until });
+        }
+        let Ok(_lock) = self.lock.try_lock() else {
+            return Ok(RefreshStatus::Busy);
+        };
         if !self.debounce.should_run(repo, Instant::now()) {
-            return Ok(());
+            return Ok(RefreshStatus::Debounced);
         }
-        let _guard = self.lock.lock().await;
         let argv = build_argv(&self.argv, repo);
-        let Some((program, args)) = argv.split_first() else {
-            return Err("empty refresh command".to_string());
-        };
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = match tokio::time::timeout(self.timeout, cmd.output()).await {
-            Err(_) => return Err("timeout".to_string()),
-            Ok(Err(e)) => return Err(e.to_string()),
-            Ok(Ok(output)) => output,
-        };
-        if output.status.success() {
-            return Ok(());
+        match run_command(&argv, self.timeout).await {
+            Ok(()) => {
+                self.backoff.clear(repo);
+                Ok(RefreshStatus::Refreshed)
+            }
+            Err(e @ RefreshError::Timeout { .. }) => {
+                self.backoff
+                    .trip_sticky(repo, self.repo_last_indexed(repo).await);
+                Err(e)
+            }
+            Err(e) => {
+                self.backoff.trip_window(repo, Instant::now());
+                Err(e)
+            }
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let chars: Vec<char> = stderr.chars().collect();
-        let start = chars.len().saturating_sub(500);
-        Err(chars[start..].iter().collect())
     }
 }
 
@@ -550,46 +762,116 @@ mod tests {
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
+    fn matches_window(r: &Result<RefreshStatus, RefreshError>) -> bool {
+        matches!(
+            r,
+            Ok(RefreshStatus::BackedOff {
+                until: BackoffUntil::Window { .. }
+            })
+        )
+    }
+
+    const MANUAL: Result<RefreshStatus, RefreshError> = Ok(RefreshStatus::BackedOff {
+        until: BackoffUntil::ManualIndex,
+    });
+
     #[tokio::test]
-    async fn refresh_success() {
+    async fn refresh_success_returns_refreshed() {
         let r = CommandRefresher::new(config(sh("exit 0"), Duration::from_secs(5), Duration::ZERO));
-        assert_eq!(r.refresh("/r").await, Ok(()));
-        assert_eq!(NoRefresh.refresh("/r").await, Ok(()));
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(NoRefresh.refresh("/r").await, Ok(RefreshStatus::Refreshed));
     }
 
     #[tokio::test]
-    async fn refresh_failure_reports_error() {
+    async fn refresh_failure_reports_exit() {
         let r = CommandRefresher::new(config(
             sh("echo oops >&2; exit 3"),
             Duration::from_secs(5),
             Duration::ZERO,
         ));
-        let err = r.refresh("/r").await.expect_err("fails");
-        assert!(err.contains("oops"));
+        match r.refresh("/r").await {
+            Err(RefreshError::Exit { code, stderr_tail }) => {
+                assert_eq!(code, Some(3));
+                assert!(stderr_tail.contains("oops"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[tokio::test]
-    async fn refresh_spawn_failure_is_error() {
+    async fn refresh_spawn_failure_is_spawn_error() {
         let r = CommandRefresher::new(config(
             vec!["/nonexistent/ariadne-cmd".to_string()],
             Duration::from_secs(5),
             Duration::ZERO,
         ));
-        assert!(r.refresh("/r").await.is_err());
+        assert!(matches!(
+            r.refresh("/r").await,
+            Err(RefreshError::Spawn { .. })
+        ));
         let empty =
             CommandRefresher::new(config(Vec::new(), Duration::from_secs(5), Duration::ZERO));
         // an empty template still gets the repo appended, so it spawns `/r`
-        assert!(empty.refresh("/r").await.is_err());
+        assert!(matches!(
+            empty.refresh("/r").await,
+            Err(RefreshError::Spawn { .. })
+        ));
+        assert!(matches!(
+            run_command(&[], Duration::from_secs(1)).await,
+            Err(RefreshError::Spawn { .. })
+        ));
     }
 
     #[tokio::test]
-    async fn refresh_timeout() {
+    async fn refresh_timeout_is_typed() {
         let r = CommandRefresher::new(config(
             sh("sleep 5"),
             Duration::from_millis(100),
             Duration::ZERO,
         ));
-        assert_eq!(r.refresh("/r").await, Err("timeout".to_string()));
+        assert_eq!(
+            r.refresh("/r").await,
+            Err(RefreshError::Timeout {
+                after: Duration::from_millis(100)
+            })
+        );
+    }
+
+    #[test]
+    fn error_display_texts() {
+        assert_eq!(
+            RefreshError::Timeout {
+                after: Duration::from_secs(2)
+            }
+            .to_string(),
+            "timed out after 2s and was stopped"
+        );
+        assert_eq!(
+            RefreshError::Exit {
+                code: Some(3),
+                stderr_tail: "x".into()
+            }
+            .to_string(),
+            "exited with status 3: x"
+        );
+        assert_eq!(
+            RefreshError::Exit {
+                code: None,
+                stderr_tail: "x".into()
+            }
+            .to_string(),
+            "exited with signal: x"
+        );
+        assert_eq!(
+            RefreshError::Wait {
+                message: "m".into()
+            }
+            .to_string(),
+            "could not wait for refresh command: m"
+        );
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::ZERO), 1);
+        assert_eq!(ceil_secs(Duration::from_millis(2001)), 3);
     }
 
     #[test]
@@ -610,13 +892,211 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn debounced_second_call_does_not_spawn() {
+    async fn debounced_second_success_reports_debounced() {
         let r = CommandRefresher::new(config(
-            sh("exit 3"),
+            sh("exit 0"),
             Duration::from_secs(5),
             Duration::from_secs(60),
         ));
-        assert!(r.refresh("/r").await.is_err());
-        assert_eq!(r.refresh("/r").await, Ok(()));
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Debounced));
+    }
+
+    #[tokio::test]
+    async fn failure_trips_window_and_does_not_respawn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("marker");
+        let r = CommandRefresher::new(config(
+            sh(&format!("echo x >> '{}'; exit 3", marker.display())),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert!(matches!(
+            r.refresh("/r").await,
+            Err(RefreshError::Exit { code: Some(3), .. })
+        ));
+        assert!(matches_window(&r.refresh("/r").await));
+        let lines = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(lines.lines().count(), 1);
+    }
+
+    #[test]
+    fn backoff_window_blocks_then_expires() {
+        let b = Backoff::new(Duration::from_secs(600));
+        let now = Instant::now();
+        b.trip_window("/r", now);
+        assert_eq!(
+            b.check("/r", now + Duration::from_secs(59), None),
+            Some(BackoffUntil::Window {
+                remaining: Duration::from_secs(541)
+            })
+        );
+        assert_eq!(b.check("/r", now + Duration::from_secs(601), None), None);
+        assert_eq!(b.check("/r", now, None), None);
+    }
+
+    #[test]
+    fn backoff_sticky_stays_past_window() {
+        let b = Backoff::new(Duration::from_secs(600));
+        let now = Instant::now();
+        b.trip_sticky("/a", Some("t0".into()));
+        assert!(b.is_sticky("/a"));
+        assert_eq!(
+            b.check("/a", now + Duration::from_secs(3600), Some("t0")),
+            Some(BackoffUntil::ManualIndex)
+        );
+    }
+
+    #[test]
+    fn backoff_sticky_clears_when_last_indexed_changes() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", Some("t0".into()));
+        assert_eq!(b.check("/a", Instant::now(), Some("t1")), None);
+        assert!(!b.is_sticky("/a"));
+    }
+
+    #[test]
+    fn backoff_sticky_clears_when_last_indexed_appears() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", None);
+        assert_eq!(b.check("/a", Instant::now(), Some("t1")), None);
+    }
+
+    #[test]
+    fn backoff_sticky_stays_when_last_indexed_missing() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", None);
+        assert_eq!(
+            b.check("/a", Instant::now(), None),
+            Some(BackoffUntil::ManualIndex)
+        );
+    }
+
+    #[test]
+    fn backoff_sticky_stays_on_read_failure() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", Some("t0".into()));
+        assert_eq!(
+            b.check("/a", Instant::now(), None),
+            Some(BackoffUntil::ManualIndex)
+        );
+    }
+
+    #[test]
+    fn backoff_clear_unblocks() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_window("/r", Instant::now());
+        b.clear("/r");
+        assert_eq!(b.check("/r", Instant::now(), None), None);
+    }
+
+    #[test]
+    fn backoff_is_per_repo() {
+        let b = Backoff::new(Duration::from_secs(600));
+        let now = Instant::now();
+        b.trip_window("/a", now);
+        assert!(b.check("/a", now, None).is_some());
+        assert_eq!(b.check("/b", now, None), None);
+    }
+
+    #[test]
+    fn last_indexed_at_reads_repo_entry() {
+        let meta = br#"{"repos":{"/a":{"lastIndexedAt":"t0","fileHashes":{}}}}"#;
+        assert_eq!(last_indexed_at(meta, "/a"), Some("t0".to_string()));
+    }
+
+    #[test]
+    fn last_indexed_at_missing_repo_is_none() {
+        let meta = br#"{"repos":{"/a":{"lastIndexedAt":"t0","fileHashes":{}}}}"#;
+        assert_eq!(last_indexed_at(meta, "/b"), None);
+    }
+
+    #[test]
+    fn last_indexed_at_garbled_is_none() {
+        assert_eq!(last_indexed_at(b"{ not json", "/a"), None);
+        assert_eq!(
+            last_indexed_at(br#"{"repos":{"/a":{"lastIndexedAt":5}}}"#, "/a"),
+            None
+        );
+    }
+
+    fn write_meta(path: &Path, entries: &[(&str, &str)]) {
+        let repos: serde_json::Map<String, serde_json::Value> = entries
+            .iter()
+            .map(|(repo, at)| {
+                (
+                    (*repo).to_string(),
+                    serde_json::json!({"lastIndexedAt": at, "fileHashes": {}}),
+                )
+            })
+            .collect();
+        let doc = serde_json::json!({ "repos": repos });
+        std::fs::write(path, doc.to_string()).expect("write meta");
+    }
+
+    /// A refresher whose first call for `/a` has timed out and tripped a sticky pause.
+    async fn timed_out_refresher(dir: &Path) -> (CommandRefresher, PathBuf, PathBuf) {
+        let meta = dir.join("meta.json");
+        let flag = dir.join("flag");
+        write_meta(&meta, &[("/a", "t0")]);
+        std::fs::write(&flag, "").expect("flag");
+        let mut c = config(
+            sh(&format!(
+                "if [ -e '{}' ]; then sleep 5; fi; exit 0",
+                flag.display()
+            )),
+            Duration::from_millis(300),
+            Duration::ZERO,
+        );
+        c.meta_path = meta.clone();
+        let r = CommandRefresher::new(c);
+        assert!(matches!(
+            r.refresh("/a").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        (r, meta, flag)
+    }
+
+    #[tokio::test]
+    async fn timeout_then_manual_index_reenables_refresh() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (r, meta, flag) = timed_out_refresher(dir.path()).await;
+        assert_eq!(r.refresh("/a").await, MANUAL);
+        std::fs::remove_file(&flag).expect("rm flag");
+        write_meta(&meta, &[("/a", "t1")]);
+        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Refreshed));
+    }
+
+    #[tokio::test]
+    async fn sticky_survives_meta_write_for_other_repo() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (r, meta, flag) = timed_out_refresher(dir.path()).await;
+        std::fs::remove_file(&flag).expect("rm flag");
+        write_meta(&meta, &[("/a", "t0"), ("/b", "t9")]);
+        assert_eq!(r.refresh("/a").await, MANUAL);
+    }
+
+    #[tokio::test]
+    async fn sticky_stays_paused_on_garbled_meta() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (r, meta, _flag) = timed_out_refresher(dir.path()).await;
+        std::fs::write(&meta, "{ not json").expect("garble");
+        assert_eq!(r.refresh("/a").await, MANUAL);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_other_repo_is_busy() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 1"),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        let (a, b) = tokio::join!(r.refresh("/a"), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r.refresh("/b").await
+        });
+        assert_eq!(a, Ok(RefreshStatus::Refreshed));
+        assert_eq!(b, Ok(RefreshStatus::Busy));
+        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
     }
 }

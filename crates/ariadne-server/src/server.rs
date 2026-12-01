@@ -14,7 +14,7 @@ use rmcp::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::refresh::Refresher;
+use crate::refresh::{ceil_secs, BackoffUntil, RefreshStatus, Refresher};
 use crate::render::{no_index_message, render_hits};
 
 /// Arguments of the `search` tool.
@@ -96,8 +96,30 @@ impl AriadneServer {
                 return Ok(text(no_index_message(&label)));
             }
             if args.refresh != Some(false) {
-                if let Err(e) = self.refresher.refresh(repo).await {
-                    eprintln!("ariadne: refresh failed for {repo}: {e}");
+                match self.refresher.refresh(repo).await {
+                    Ok(RefreshStatus::Refreshed) => {}
+                    Ok(RefreshStatus::Debounced) => {
+                        eprintln!("ariadne: refresh skipped for {repo}: debounced");
+                    }
+                    Ok(RefreshStatus::Busy) => {
+                        eprintln!("ariadne: refresh skipped for {repo}: busy");
+                    }
+                    Ok(RefreshStatus::BackedOff {
+                        until: BackoffUntil::Window { remaining },
+                    }) => {
+                        eprintln!(
+                            "ariadne: refresh skipped for {repo}: backing off for {}s",
+                            ceil_secs(remaining)
+                        );
+                    }
+                    Ok(RefreshStatus::BackedOff {
+                        until: BackoffUntil::ManualIndex,
+                    }) => {
+                        eprintln!(
+                            "ariadne: refresh skipped for {repo}: paused until a manual index run"
+                        );
+                    }
+                    Err(e) => eprintln!("ariadne: refresh failed for {repo}: {e}"),
                 }
             }
         }
@@ -174,7 +196,7 @@ impl ServerHandler for AriadneServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::refresh::NoRefresh;
+    use crate::refresh::{NoRefresh, RefreshError};
     use ariadne_store::config::StoreConfig;
     use ariadne_store::embed::FakeEmbedder;
     use ariadne_store::record::CodeRecord;
@@ -186,17 +208,23 @@ mod tests {
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    type Outcome = Result<RefreshStatus, RefreshError>;
+
     struct RecordingRefresher {
         calls: AtomicUsize,
-        err: Option<String>,
+        outcome: Outcome,
     }
 
     #[async_trait::async_trait]
     impl Refresher for RecordingRefresher {
-        async fn refresh(&self, _repo: &str) -> Result<(), String> {
+        async fn refresh(&self, _repo: &str) -> Outcome {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.err.clone().map_or(Ok(()), Err)
+            self.outcome.clone()
         }
+    }
+
+    fn refreshed() -> Outcome {
+        Ok(RefreshStatus::Refreshed)
     }
 
     fn record(repo: &str, i: u8) -> CodeRecord {
@@ -270,7 +298,7 @@ mod tests {
         refresher: Arc<RecordingRefresher>,
     }
 
-    async fn fixture(count: u8, err: Option<&str>) -> Fixture {
+    async fn fixture(count: u8, outcome: Outcome) -> Fixture {
         let db = tempfile::tempdir().expect("db");
         let repo_dir = tempfile::tempdir().expect("repo");
         let repo = repo_dir
@@ -286,7 +314,7 @@ mod tests {
         let reader = CodebaseReader::open(&cfg).await.expect("open");
         let refresher = Arc::new(RecordingRefresher {
             calls: AtomicUsize::new(0),
-            err: err.map(str::to_string),
+            outcome,
         });
         let server = AriadneServer::new(
             Some(Arc::new(reader)),
@@ -326,7 +354,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_cold_repo_returns_no_index() {
-        let f = fixture(2, None).await;
+        let f = fixture(2, refreshed()).await;
         let other = tempfile::tempdir().expect("other");
         let raw = other.path().to_string_lossy().to_string();
         let out = run(&f.server, args("q", Some(&raw))).await;
@@ -336,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_unknown_path_returns_no_index() {
-        let f = fixture(2, None).await;
+        let f = fixture(2, refreshed()).await;
         let out = run(&f.server, args("q", Some("/nonexistent/ariadne/path"))).await;
         assert_eq!(
             out,
@@ -346,7 +374,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_warm_repo_returns_blocks() {
-        let f = fixture(3, None).await;
+        let f = fixture(3, refreshed()).await;
         let out = run(&f.server, args("q", Some(&f.repo))).await;
         assert!(out.starts_with("### [1] "));
         assert!(out.contains("(function: sym"));
@@ -356,14 +384,14 @@ mod tests {
 
     #[tokio::test]
     async fn search_refresh_true_invokes_refresher() {
-        let f = fixture(2, None).await;
+        let f = fixture(2, refreshed()).await;
         run(&f.server, args("q", Some(&f.repo))).await;
         assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn search_refresh_false_skips_refresher() {
-        let f = fixture(2, None).await;
+        let f = fixture(2, refreshed()).await;
         let mut a = args("q", Some(&f.repo));
         a.refresh = Some(false);
         run(&f.server, a).await;
@@ -372,15 +400,44 @@ mod tests {
 
     #[tokio::test]
     async fn search_refresh_failure_still_searches() {
-        let f = fixture(2, Some("boom")).await;
+        let f = fixture(
+            2,
+            Err(RefreshError::Exit {
+                code: Some(1),
+                stderr_tail: "boom".to_string(),
+            }),
+        )
+        .await;
         let out = run(&f.server, args("q", Some(&f.repo))).await;
         assert!(out.starts_with("### [1] "));
         assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
+    async fn search_skipped_refresh_statuses_still_search() {
+        let skips = [
+            RefreshStatus::Debounced,
+            RefreshStatus::Busy,
+            RefreshStatus::BackedOff {
+                until: BackoffUntil::Window {
+                    remaining: std::time::Duration::from_secs(5),
+                },
+            },
+            RefreshStatus::BackedOff {
+                until: BackoffUntil::ManualIndex,
+            },
+        ];
+        for status in skips {
+            let f = fixture(2, Ok(status)).await;
+            let out = run(&f.server, args("q", Some(&f.repo))).await;
+            assert!(out.starts_with("### [1] "), "{status:?}");
+            assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn search_without_workspace_searches_all() {
-        let f = fixture(2, None).await;
+        let f = fixture(2, refreshed()).await;
         let out = run(&f.server, args("q", None)).await;
         assert!(out.starts_with("### [1] "));
         assert_eq!(f.refresher.calls.load(Ordering::SeqCst), 0);
@@ -388,7 +445,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_clamps_limit() {
-        let f = fixture(60, None).await;
+        let f = fixture(60, refreshed()).await;
         let mut a = args("q", None);
         a.limit = Some(1000);
         assert_eq!(run(&f.server, a).await.matches("### [").count(), 50);
@@ -435,7 +492,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_lists_repos() {
-        let f = fixture(3, None).await;
+        let f = fixture(3, refreshed()).await;
         let r = f
             .server
             .status(Parameters(StatusArgs {}))
