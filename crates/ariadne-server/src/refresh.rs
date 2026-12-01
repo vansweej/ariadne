@@ -1,4 +1,7 @@
-//! Optional index refresh before searching, with debounce.
+//! Optional index refresh before searching, with debounce, backoff and a hard timeout.
+//!
+//! Unix-only: refresh commands run in their own process group; on timeout the
+//! group is SIGKILLed and the leader reaped before the next refresh can start.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -9,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use ariadne_store::config::StoreConfig;
 use async_trait::async_trait;
+use rustix::io::Errno;
+use rustix::process::{kill_process_group, Pid, Signal};
+use tokio::io::AsyncReadExt;
 
 /// Default refresh timeout in seconds.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -452,6 +458,62 @@ impl CommandRefresher {
     }
 }
 
+/// How long to wait for the leader to be reaped after the group was killed.
+const REAP_BOUND: Duration = Duration::from_secs(5);
+/// How long to keep reading stderr after the leader exited.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
+
+/// Kills the refresh process group when a run is abandoned (timeout or dropped
+/// request future); disarmed once the leader has been reaped.
+struct GroupKill {
+    pgid: Option<Pid>,
+    armed: bool,
+}
+
+impl GroupKill {
+    fn fire(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+        if let Err(e) = kill_process_group(pgid, Signal::KILL) {
+            if e != Errno::SRCH {
+                eprintln!("ariadne: could not kill refresh process group: {e}");
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
+fn last_chars(bytes: &[u8], n: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(n)..].iter().collect()
+}
+
+async fn read_tail(reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
+    let abort = reader.abort_handle();
+    match tokio::time::timeout(STDERR_GRACE, reader).await {
+        Ok(Ok(buf)) => last_chars(&buf, 500),
+        _ => {
+            abort.abort();
+            String::new()
+        }
+    }
+}
+
 async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshError> {
     let Some((program, args)) = argv.split_first() else {
         return Err(RefreshError::Spawn {
@@ -463,26 +525,61 @@ async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshEr
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let output = match tokio::time::timeout(timeout, cmd.output()).await {
-        Err(_) => return Err(RefreshError::Timeout { after: timeout }),
+        .kill_on_drop(true)
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| RefreshError::Spawn {
+        message: e.to_string(),
+    })?;
+    // `id()` is `None` once the child is reaped, so capture the group id now.
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
+    // Declared after `child`, so it drops first: the whole group is killed
+    // before `child`'s own `kill_on_drop` runs.
+    let mut guard = GroupKill { pgid, armed: true };
+    let stderr = child.stderr.take();
+    let reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            // a read error just ends the capture; the tail is for logging only
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            let tail = read_tail(reader).await;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(RefreshError::Exit {
+                    code: status.code(),
+                    stderr_tail: tail,
+                })
+            }
+        }
         Ok(Err(e)) => {
-            return Err(RefreshError::Spawn {
+            guard.fire();
+            reader.abort();
+            Err(RefreshError::Wait {
                 message: e.to_string(),
             })
         }
-        Ok(Ok(output)) => output,
-    };
-    if output.status.success() {
-        return Ok(());
+        Err(_) => {
+            // the leader is still unreaped, so its pid cannot have been reused
+            guard.fire();
+            if tokio::time::timeout(REAP_BOUND, child.wait())
+                .await
+                .is_err()
+            {
+                eprintln!("ariadne: refresh leader not reaped within 5s");
+            }
+            reader.abort();
+            Err(RefreshError::Timeout { after: timeout })
+        }
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let chars: Vec<char> = stderr.chars().collect();
-    let start = chars.len().saturating_sub(500);
-    Err(RefreshError::Exit {
-        code: output.status.code(),
-        stderr_tail: chars[start..].iter().collect(),
-    })
 }
 
 #[async_trait]
@@ -1098,5 +1195,114 @@ mod tests {
         assert_eq!(a, Ok(RefreshStatus::Refreshed));
         assert_eq!(b, Ok(RefreshStatus::Busy));
         assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
+    }
+
+    fn heartbeat_script(hb: &Path) -> String {
+        format!(
+            "(i=0; while :; do i=$((i+1)); echo $i > '{}'; sleep 0.2; done) & sleep 30",
+            hb.display()
+        )
+    }
+
+    fn read_hb(hb: &Path) -> Option<u64> {
+        std::fs::read_to_string(hb).ok()?.trim().parse().ok()
+    }
+
+    async fn wait_for_heartbeat(hb: &Path) {
+        for _ in 0..50 {
+            if read_hb(hb).is_some_and(|v| v >= 2) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("heartbeat never advanced");
+    }
+
+    /// The heartbeat advanced before the kill, and no longer changes after it.
+    async fn assert_heartbeat_ran_then_stopped(hb: &Path) {
+        let v1 = read_hb(hb).expect("heartbeat file exists");
+        assert!(v1 >= 2, "heartbeat only reached {v1}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(read_hb(hb), Some(v1), "process group is still running");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_whole_process_group() {
+        let dir = tempfile::tempdir().expect("dir");
+        let hb = dir.path().join("hb");
+        let r = CommandRefresher::new(config(
+            sh(&heartbeat_script(&hb)),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        ));
+        assert!(matches!(
+            r.refresh("/r").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        assert_heartbeat_ran_then_stopped(&hb).await;
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_promptly() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 30"),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        ));
+        let start = Instant::now();
+        assert!(r.refresh("/r").await.is_err());
+        assert!(start.elapsed() < Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn timeout_releases_lock_after_kill() {
+        let dir = tempfile::tempdir().expect("dir");
+        let flag = dir.path().join("flag");
+        std::fs::write(&flag, "").expect("flag");
+        let r = CommandRefresher::new(config(
+            sh(&format!(
+                "if [ -e '{}' ]; then sleep 30; fi; exit 0",
+                flag.display()
+            )),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        ));
+        assert!(matches!(
+            r.refresh("/a").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        std::fs::remove_file(&flag).expect("rm flag");
+        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
+    }
+
+    #[tokio::test]
+    async fn dropped_refresh_kills_process_group() {
+        let dir = tempfile::tempdir().expect("dir");
+        let hb = dir.path().join("hb");
+        let r = std::sync::Arc::new(CommandRefresher::new(config(
+            sh(&heartbeat_script(&hb)),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        )));
+        let task = {
+            let r = r.clone();
+            tokio::spawn(async move { r.refresh("/r").await })
+        };
+        wait_for_heartbeat(&hb).await;
+        task.abort();
+        assert!(task.await.is_err());
+        assert_heartbeat_ran_then_stopped(&hb).await;
+    }
+
+    #[tokio::test]
+    async fn background_child_does_not_block_success() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 5 & exit 0"),
+            Duration::from_secs(10),
+            Duration::ZERO,
+        ));
+        let start = Instant::now();
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
+        assert!(start.elapsed() < Duration::from_secs(4));
     }
 }
