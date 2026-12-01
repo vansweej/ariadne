@@ -88,10 +88,12 @@ dependencies = [
  "async-trait",
  "lancedb",
  "rmcp",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

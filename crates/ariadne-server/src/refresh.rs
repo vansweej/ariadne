@@ -1,17 +1,130 @@
-//! Optional index refresh before searching, with debounce.
+//! Optional index refresh before searching, with debounce, backoff and a hard timeout.
+//!
+//! Unix-only: refresh commands run in their own process group; on timeout the
+//! group is SIGKILLed and the leader reaped before the next refresh can start.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use ariadne_store::config::StoreConfig;
 use async_trait::async_trait;
+use rustix::io::Errno;
+use rustix::process::{kill_process_group, Pid, Signal};
+use tokio::io::AsyncReadExt;
+
+use crate::render::shell_quote;
+
+/// Default refresh timeout in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Largest accepted refresh timeout in seconds.
+pub const MAX_TIMEOUT_SECS: u64 = 300;
+/// Default debounce window in seconds.
+pub const DEFAULT_DEBOUNCE_SECS: u64 = 30;
+/// Default backoff window after a failed refresh, in seconds.
+pub const DEFAULT_BACKOFF_SECS: u64 = 600;
+/// Largest accepted backoff window in seconds.
+pub const MAX_BACKOFF_SECS: u64 = 86_400;
+
+/// Stand-in for the repo path while validating a command template.
+const SENTINEL: &str = "<ariadne-repo>";
+
+/// Why a refresh did not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackoffUntil {
+    /// Paused for a fixed window after a failed refresh.
+    Window {
+        /// Time left in the window.
+        remaining: Duration,
+    },
+    /// Paused after a timeout until that repo is indexed again or ariadne restarts.
+    ManualIndex,
+}
+
+/// Outcome of a refresh call that did not fail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshStatus {
+    /// The refresh command ran and succeeded.
+    Refreshed,
+    /// Skipped: the repo was refreshed within the debounce window.
+    Debounced,
+    /// Skipped: another refresh is running.
+    Busy,
+    /// Skipped: refresh for this repo is paused.
+    BackedOff {
+        /// How long the pause lasts.
+        until: BackoffUntil,
+    },
+}
+
+fn exit_label(code: &Option<i32>) -> String {
+    code.map_or_else(|| "signal".to_string(), |c| format!("status {c}"))
+}
+
+/// Why a refresh failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RefreshError {
+    /// The command did not finish in time and was stopped.
+    #[error("timed out after {}s and was stopped", .after.as_secs())]
+    Timeout {
+        /// The timeout that expired.
+        after: Duration,
+    },
+    /// The command exited unsuccessfully.
+    #[error("exited with {}: {stderr_tail}", exit_label(.code))]
+    Exit {
+        /// Exit code, `None` when killed by a signal.
+        code: Option<i32>,
+        /// Last part of the command's stderr.
+        stderr_tail: String,
+    },
+    /// The command could not be started.
+    #[error("could not start refresh command: {message}")]
+    Spawn {
+        /// Operating-system error text.
+        message: String,
+    },
+    /// Waiting for the command failed.
+    #[error("could not wait for refresh command: {message}")]
+    Wait {
+        /// Operating-system error text.
+        message: String,
+    },
+}
+
+impl RefreshError {
+    /// Short phrase for a user-facing notice; the stderr tail is not included.
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Timeout { .. } => "timed out".to_string(),
+            Self::Exit {
+                code: Some(code), ..
+            } => format!("exit status {code}"),
+            Self::Exit { code: None, .. } => "terminated by signal".to_string(),
+            Self::Spawn { .. } => "command could not be started".to_string(),
+            Self::Wait { .. } => "command could not be awaited".to_string(),
+        }
+    }
+}
+
+/// Whole seconds in `d`, rounded up, at least 1.
+pub fn ceil_secs(d: Duration) -> u64 {
+    (d.as_secs() + u64::from(d.subsec_nanos() > 0)).max(1)
+}
 
 /// Refreshes the index of one repository.
 #[async_trait]
 pub trait Refresher: Send + Sync {
-    /// Refresh `repo`; the error text is for logging only.
-    async fn refresh(&self, repo: &str) -> Result<(), String>;
+    /// Refresh `repo`, or report why it was skipped or failed.
+    async fn refresh(&self, repo: &str) -> Result<RefreshStatus, RefreshError>;
+
+    /// The command that rebuilds the index of `repo` by hand, when known.
+    fn hint_command(&self, _repo: &str) -> Option<String> {
+        None
+    }
 }
 
 /// Refresher that does nothing.
@@ -19,12 +132,15 @@ pub struct NoRefresh;
 
 #[async_trait]
 impl Refresher for NoRefresh {
-    async fn refresh(&self, _repo: &str) -> Result<(), String> {
-        Ok(())
+    async fn refresh(&self, _repo: &str) -> Result<RefreshStatus, RefreshError> {
+        Ok(RefreshStatus::Refreshed)
     }
 }
 
 /// Replace every `{repo}` token in `template`; append `repo` when there is none.
+///
+/// The repo is appended when no token has `{repo}`; for `index-codebase` use
+/// `index-codebase {repo} --ttl 3650` (validated in [`RefreshConfig::from_env`]).
 pub fn build_argv(template: &[String], repo: &str) -> Vec<String> {
     let has_token = template.iter().any(|a| a.contains("{repo}"));
     let mut argv: Vec<String> = template.iter().map(|a| a.replace("{repo}", repo)).collect();
@@ -32,6 +148,179 @@ pub fn build_argv(template: &[String], repo: &str) -> Vec<String> {
         argv.push(repo.to_string());
     }
     argv
+}
+
+/// First argument after the program that does not start with `--`.
+///
+/// Mirrors how the TS indexer picks its repo (`cli.ts:57`): option values are
+/// not skipped, so `--ttl 3650 /repo` takes `3650` as the repo.
+pub fn first_positional(argv: &[String]) -> Option<&str> {
+    argv.iter()
+        .skip(1)
+        .map(String::as_str)
+        .find(|a| !a.starts_with("--"))
+}
+
+/// Path of the indexer's staleness metadata for `db_path`.
+///
+/// Mirrors `index-codebase.ts:180`: the db path with `.meta.json` appended.
+pub fn meta_path_for(db_path: &Path) -> PathBuf {
+    let mut s: OsString = db_path.as_os_str().to_os_string();
+    s.push(".meta.json");
+    PathBuf::from(s)
+}
+
+/// Why a refresh command template was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RefreshConfigError {
+    /// The template contains a `--force` token.
+    #[error(
+        "--force is not allowed in ARIADNE_REFRESH_CMD (refresh runs are timed and may be killed; forced runs are manual-only)"
+    )]
+    ForceNotAllowed,
+    /// `index-codebase` would not receive the repo as its first positional.
+    #[error(
+        "index-codebase would take {first:?} as the repo; use `index-codebase {{repo}} --ttl 3650`"
+    )]
+    MisorderedRepo {
+        /// The token `index-codebase` would take as the repo.
+        first: String,
+    },
+}
+
+/// Validated refresh configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshConfig {
+    /// Whitespace-split command template.
+    pub argv: Vec<String>,
+    /// Time allowed for one refresh run.
+    pub timeout: Duration,
+    /// Minimum time between two runs for the same repo.
+    pub debounce: Duration,
+    /// Pause after a failed (non-timeout) refresh.
+    pub backoff: Duration,
+    /// Staleness metadata file written by the indexer.
+    pub meta_path: PathBuf,
+    /// Non-fatal problems found while reading the configuration.
+    pub warnings: Vec<String>,
+}
+
+fn parse_secs(
+    get_env: &dyn Fn(&str) -> Option<String>,
+    key: &str,
+    default: u64,
+    lo: u64,
+    hi: u64,
+    warnings: &mut Vec<String>,
+) -> Duration {
+    let Some(raw) = get_env(key).filter(|v| !v.trim().is_empty()) else {
+        return Duration::from_secs(default);
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(v) if (lo..=hi).contains(&v) => Duration::from_secs(v),
+        _ => {
+            warnings.push(format!(
+                "{key}={raw:?} is invalid (allowed {lo}..={hi}); using {default}"
+            ));
+            Duration::from_secs(default)
+        }
+    }
+}
+
+fn check_order(argv: &[String], warnings: &mut Vec<String>) -> Result<(), RefreshConfigError> {
+    let built = build_argv(argv, SENTINEL);
+    let first = first_positional(&built);
+    let is_index_codebase = argv
+        .first()
+        .and_then(|p| Path::new(p).file_name())
+        .is_some_and(|n| n == "index-codebase");
+    if first != Some(SENTINEL) {
+        let found = first.unwrap_or("<none>");
+        if is_index_codebase {
+            return Err(RefreshConfigError::MisorderedRepo {
+                first: found.to_string(),
+            });
+        }
+        warnings.push(format!(
+            "refresh command would receive {found:?} before the repo; put {{repo}} directly after the program if it expects the repo first"
+        ));
+    }
+    if is_index_codebase && !argv.iter().any(|a| a == "--ttl") {
+        warnings.push(
+            "index-codebase refresh has no --ttl; the TTL sweep would drop this repo's rows for files unchanged for more than 30 days (use --ttl 3650)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+impl RefreshConfig {
+    /// Build from `ARIADNE_REFRESH_CMD`, `ARIADNE_REFRESH_TIMEOUT_SECS`,
+    /// `ARIADNE_REFRESH_DEBOUNCE_SECS` and `ARIADNE_REFRESH_BACKOFF_SECS`.
+    ///
+    /// `Ok(None)` when the command is empty or unset. Invalid numbers fall back
+    /// to their defaults with a warning.
+    pub fn from_env(
+        get_env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, RefreshConfigError> {
+        let Some(cmd) = get_env("ARIADNE_REFRESH_CMD") else {
+            return Ok(None);
+        };
+        let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+        if argv.is_empty() {
+            return Ok(None);
+        }
+        if argv.iter().any(|a| a == "--force") {
+            return Err(RefreshConfigError::ForceNotAllowed);
+        }
+        let mut warnings = Vec::new();
+        check_order(&argv, &mut warnings)?;
+        let db_path = StoreConfig::from_env(get_env).db_path;
+        let meta_path = meta_path_for(&db_path);
+        if let Some(v) = argv
+            .iter()
+            .position(|a| a == "--db-path")
+            .and_then(|i| argv.get(i + 1))
+        {
+            if Path::new(v) != db_path {
+                warnings.push(format!(
+                    "ARIADNE_REFRESH_CMD passes --db-path {v:?} but ariadne reads {db_path:?}; a manual index run cannot clear a timeout pause before restart"
+                ));
+            }
+        }
+        let timeout = parse_secs(
+            get_env,
+            "ARIADNE_REFRESH_TIMEOUT_SECS",
+            DEFAULT_TIMEOUT_SECS,
+            1,
+            MAX_TIMEOUT_SECS,
+            &mut warnings,
+        );
+        let debounce = parse_secs(
+            get_env,
+            "ARIADNE_REFRESH_DEBOUNCE_SECS",
+            DEFAULT_DEBOUNCE_SECS,
+            0,
+            u64::MAX,
+            &mut warnings,
+        );
+        let backoff = parse_secs(
+            get_env,
+            "ARIADNE_REFRESH_BACKOFF_SECS",
+            DEFAULT_BACKOFF_SECS,
+            1,
+            MAX_BACKOFF_SECS,
+            &mut warnings,
+        );
+        Ok(Some(Self {
+            argv,
+            timeout,
+            debounce,
+            backoff,
+            meta_path,
+            warnings,
+        }))
+    }
 }
 
 /// Per-repo rate limiter.
@@ -64,78 +353,300 @@ impl Debouncer {
     }
 }
 
+/// Parse `repos[repo].lastIndexedAt` out of the indexer's `meta.json`.
+///
+/// Mirrors `GlobalMeta` / `RepoMeta` in `index-codebase.ts:129-138`. Any
+/// problem (bad JSON, missing repo, wrong type) gives `None`.
+pub fn last_indexed_at(meta_json: &[u8], repo: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(meta_json).ok()?;
+    v.get("repos")?
+        .get(repo)?
+        .get("lastIndexedAt")?
+        .as_str()
+        .map(str::to_string)
+}
+
+enum Entry {
+    Until(Instant),
+    Sticky(Option<String>),
+}
+
+/// Per-repo pause after a failed refresh.
+///
+/// A window entry expires on its own; a sticky entry (after a timeout) clears
+/// only when the repo's `lastIndexedAt` changes. State is in memory only.
+pub struct Backoff {
+    window: Duration,
+    entries: Mutex<HashMap<String, Entry>>,
+}
+
+impl Backoff {
+    /// Create a backoff with the given window length.
+    pub fn new(window: Duration) -> Self {
+        Self {
+            window,
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// True when `repo` has a sticky (timeout) pause.
+    pub fn is_sticky(&self, repo: &str) -> bool {
+        self.entries
+            .lock()
+            .is_ok_and(|m| matches!(m.get(repo), Some(Entry::Sticky(_))))
+    }
+
+    /// The active pause for `repo`, if any.
+    ///
+    /// `last_indexed` is the repo's current `lastIndexedAt`; it is only
+    /// consulted for sticky entries. Expired or cleared entries are removed.
+    pub fn check(
+        &self,
+        repo: &str,
+        now: Instant,
+        last_indexed: Option<&str>,
+    ) -> Option<BackoffUntil> {
+        let Ok(mut m) = self.entries.lock() else {
+            return None;
+        };
+        let (active, drop_entry) = match m.get(repo) {
+            None => return None,
+            Some(Entry::Until(until)) if now < *until => (
+                Some(BackoffUntil::Window {
+                    remaining: *until - now,
+                }),
+                false,
+            ),
+            Some(Entry::Until(_)) => (None, true),
+            Some(Entry::Sticky(recorded)) => match last_indexed {
+                Some(current) if recorded.as_deref() != Some(current) => (None, true),
+                _ => (Some(BackoffUntil::ManualIndex), false),
+            },
+        };
+        if drop_entry {
+            m.remove(repo);
+        }
+        active
+    }
+
+    /// Pause `repo` for the configured window starting at `now`.
+    pub fn trip_window(&self, repo: &str, now: Instant) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(repo.to_string(), Entry::Until(now + self.window));
+        }
+    }
+
+    /// Pause `repo` until its `lastIndexedAt` differs from `last_indexed`.
+    pub fn trip_sticky(&self, repo: &str, last_indexed: Option<String>) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(repo.to_string(), Entry::Sticky(last_indexed));
+        }
+    }
+
+    /// Remove any pause for `repo`.
+    pub fn clear(&self, repo: &str) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.remove(repo);
+        }
+    }
+}
+
 /// Refresher that runs an external command.
 pub struct CommandRefresher {
     argv: Vec<String>,
     timeout: Duration,
     debounce: Debouncer,
+    backoff: Backoff,
+    meta_path: PathBuf,
     lock: tokio::sync::Mutex<()>,
 }
 
-fn secs(get_env: &dyn Fn(&str) -> Option<String>, key: &str, default: u64) -> Duration {
-    Duration::from_secs(
-        get_env(key)
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(default),
-    )
-}
-
 impl CommandRefresher {
-    /// Create a refresher for a command template.
-    pub fn new(argv: Vec<String>, timeout: Duration, debounce_window: Duration) -> Self {
+    /// Create a refresher from a validated configuration.
+    pub fn new(config: RefreshConfig) -> Self {
         Self {
-            argv,
-            timeout,
-            debounce: Debouncer::new(debounce_window),
+            argv: config.argv,
+            timeout: config.timeout,
+            debounce: Debouncer::new(config.debounce),
+            backoff: Backoff::new(config.backoff),
+            meta_path: config.meta_path,
             lock: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// Build from `ARIADNE_REFRESH_CMD`, `ARIADNE_REFRESH_TIMEOUT_SECS` and
-    /// `ARIADNE_REFRESH_DEBOUNCE_SECS`; `None` when the command is empty or unset.
-    pub fn from_env(get_env: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
-        let cmd = get_env("ARIADNE_REFRESH_CMD")?;
-        let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
-        if argv.is_empty() {
-            return None;
+    async fn repo_last_indexed(&self, repo: &str) -> Option<String> {
+        let bytes = tokio::fs::read(&self.meta_path).await.ok()?;
+        last_indexed_at(&bytes, repo)
+    }
+}
+
+/// How long to wait for the leader to be reaped after the group was killed.
+const REAP_BOUND: Duration = Duration::from_secs(5);
+/// How long to keep reading stderr after the leader exited.
+const STDERR_GRACE: Duration = Duration::from_secs(1);
+
+/// Kills the refresh process group when a run is abandoned (timeout or dropped
+/// request future); disarmed once the leader has been reaped.
+struct GroupKill {
+    pgid: Option<Pid>,
+    armed: bool,
+}
+
+impl GroupKill {
+    fn fire(&mut self) {
+        if !self.armed {
+            return;
         }
-        Some(Self::new(
-            argv,
-            secs(get_env, "ARIADNE_REFRESH_TIMEOUT_SECS", 30),
-            secs(get_env, "ARIADNE_REFRESH_DEBOUNCE_SECS", 30),
-        ))
+        self.armed = false;
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+        if let Err(e) = kill_process_group(pgid, Signal::KILL) {
+            if e != Errno::SRCH {
+                eprintln!("ariadne: could not kill refresh process group: {e}");
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        self.fire();
+    }
+}
+
+fn last_chars(bytes: &[u8], n: usize) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let chars: Vec<char> = text.chars().collect();
+    chars[chars.len().saturating_sub(n)..].iter().collect()
+}
+
+async fn read_tail(reader: tokio::task::JoinHandle<Vec<u8>>) -> String {
+    let abort = reader.abort_handle();
+    match tokio::time::timeout(STDERR_GRACE, reader).await {
+        Ok(Ok(buf)) => last_chars(&buf, 500),
+        _ => {
+            abort.abort();
+            String::new()
+        }
+    }
+}
+
+async fn run_command(argv: &[String], timeout: Duration) -> Result<(), RefreshError> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(RefreshError::Spawn {
+            message: "empty refresh command".to_string(),
+        });
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .process_group(0);
+    let mut child = cmd.spawn().map_err(|e| RefreshError::Spawn {
+        message: e.to_string(),
+    })?;
+    // `id()` is `None` once the child is reaped, so capture the group id now.
+    let pgid = child
+        .id()
+        .and_then(|id| i32::try_from(id).ok())
+        .and_then(Pid::from_raw);
+    // Declared after `child`, so it drops first: the whole group is killed
+    // before `child`'s own `kill_on_drop` runs.
+    let mut guard = GroupKill { pgid, armed: true };
+    let stderr = child.stderr.take();
+    let reader = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr {
+            // a read error just ends the capture; the tail is for logging only
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            guard.disarm();
+            let tail = read_tail(reader).await;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(RefreshError::Exit {
+                    code: status.code(),
+                    stderr_tail: tail,
+                })
+            }
+        }
+        Ok(Err(e)) => {
+            guard.fire();
+            reader.abort();
+            Err(RefreshError::Wait {
+                message: e.to_string(),
+            })
+        }
+        Err(_) => {
+            // the leader is still unreaped, so its pid cannot have been reused
+            guard.fire();
+            if tokio::time::timeout(REAP_BOUND, child.wait())
+                .await
+                .is_err()
+            {
+                eprintln!("ariadne: refresh leader not reaped within 5s");
+            }
+            reader.abort();
+            Err(RefreshError::Timeout { after: timeout })
+        }
     }
 }
 
 #[async_trait]
 impl Refresher for CommandRefresher {
-    async fn refresh(&self, repo: &str) -> Result<(), String> {
-        if !self.debounce.should_run(repo, Instant::now()) {
-            return Ok(());
-        }
-        let _guard = self.lock.lock().await;
+    fn hint_command(&self, repo: &str) -> Option<String> {
         let argv = build_argv(&self.argv, repo);
-        let Some((program, args)) = argv.split_first() else {
-            return Err("empty refresh command".to_string());
+        Some(
+            argv.iter()
+                .map(|t| shell_quote(t))
+                .collect::<Vec<_>>()
+                .join(" "),
+        )
+    }
+
+    async fn refresh(&self, repo: &str) -> Result<RefreshStatus, RefreshError> {
+        let current = if self.backoff.is_sticky(repo) {
+            self.repo_last_indexed(repo).await
+        } else {
+            None
         };
-        let mut cmd = tokio::process::Command::new(program);
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let output = match tokio::time::timeout(self.timeout, cmd.output()).await {
-            Err(_) => return Err("timeout".to_string()),
-            Ok(Err(e)) => return Err(e.to_string()),
-            Ok(Ok(output)) => output,
-        };
-        if output.status.success() {
-            return Ok(());
+        if let Some(until) = self.backoff.check(repo, Instant::now(), current.as_deref()) {
+            return Ok(RefreshStatus::BackedOff { until });
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let chars: Vec<char> = stderr.chars().collect();
-        let start = chars.len().saturating_sub(500);
-        Err(chars[start..].iter().collect())
+        let Ok(_lock) = self.lock.try_lock() else {
+            return Ok(RefreshStatus::Busy);
+        };
+        if !self.debounce.should_run(repo, Instant::now()) {
+            return Ok(RefreshStatus::Debounced);
+        }
+        let argv = build_argv(&self.argv, repo);
+        match run_command(&argv, self.timeout).await {
+            Ok(()) => {
+                self.backoff.clear(repo);
+                Ok(RefreshStatus::Refreshed)
+            }
+            Err(e @ RefreshError::Timeout { .. }) => {
+                self.backoff
+                    .trip_sticky(repo, self.repo_last_indexed(repo).await);
+                Err(e)
+            }
+            Err(e) => {
+                self.backoff.trip_window(repo, Instant::now());
+                Err(e)
+            }
+        }
     }
 }
 
@@ -147,36 +658,56 @@ mod tests {
         vec!["sh".to_string(), "-c".to_string(), script.to_string()]
     }
 
-    fn secs_env(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
-        move |k| {
-            pairs
-                .iter()
-                .find(|(key, _)| *key == k)
-                .map(|(_, v)| (*v).to_string())
+    fn config(argv: Vec<String>, timeout: Duration, debounce: Duration) -> RefreshConfig {
+        RefreshConfig {
+            argv,
+            timeout,
+            debounce,
+            backoff: Duration::from_secs(600),
+            meta_path: PathBuf::from("/nonexistent/ariadne-test.meta.json"),
+            warnings: Vec::new(),
         }
+    }
+
+    fn cfg_from(pairs: &[(&str, &str)]) -> Result<Option<RefreshConfig>, RefreshConfigError> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        RefreshConfig::from_env(&|k| m.get(k).cloned())
+    }
+
+    fn ok_cfg(pairs: &[(&str, &str)]) -> RefreshConfig {
+        cfg_from(pairs).expect("valid").expect("some")
+    }
+
+    fn argv_of(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
     }
 
     #[test]
     fn from_env_empty_is_none() {
-        assert!(CommandRefresher::from_env(&secs_env(&[])).is_none());
-        assert!(CommandRefresher::from_env(&secs_env(&[("ARIADNE_REFRESH_CMD", "  ")])).is_none());
+        assert_eq!(cfg_from(&[]), Ok(None));
+        assert_eq!(cfg_from(&[("ARIADNE_REFRESH_CMD", "  ")]), Ok(None));
     }
 
     #[test]
     fn from_env_reads_timeouts() {
-        let env = secs_env(&[
+        let c = ok_cfg(&[
             ("ARIADNE_REFRESH_CMD", "idx --repo {repo}"),
             ("ARIADNE_REFRESH_TIMEOUT_SECS", "7"),
             ("ARIADNE_REFRESH_DEBOUNCE_SECS", "9"),
+            ("ARIADNE_REFRESH_BACKOFF_SECS", "11"),
         ]);
-        let r = CommandRefresher::from_env(&env).expect("some");
-        assert_eq!(r.argv, vec!["idx", "--repo", "{repo}"]);
-        assert_eq!(r.timeout, Duration::from_secs(7));
-        assert_eq!(r.debounce.window, Duration::from_secs(9));
-        let d =
-            CommandRefresher::from_env(&secs_env(&[("ARIADNE_REFRESH_CMD", "x")])).expect("some");
+        assert_eq!(c.argv, vec!["idx", "--repo", "{repo}"]);
+        assert_eq!(c.timeout, Duration::from_secs(7));
+        assert_eq!(c.debounce, Duration::from_secs(9));
+        assert_eq!(c.backoff, Duration::from_secs(11));
+        assert!(c.warnings.is_empty());
+        let d = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x")]);
         assert_eq!(d.timeout, Duration::from_secs(30));
-        assert_eq!(d.debounce.window, Duration::from_secs(30));
+        assert_eq!(d.debounce, Duration::from_secs(30));
+        assert_eq!(d.backoff, Duration::from_secs(600));
     }
 
     #[test]
@@ -191,41 +722,285 @@ mod tests {
         assert_eq!(build_argv(&t, "/r"), vec!["idx", "/r"]);
     }
 
+    #[test]
+    fn build_argv_appends_after_flags() {
+        let t = argv_of(&["idx", "--quiet"]);
+        assert_eq!(build_argv(&t, "/r"), vec!["idx", "--quiet", "/r"]);
+    }
+
+    #[test]
+    fn build_argv_repo_with_spaces_stays_one_token() {
+        let t = argv_of(&["idx", "{repo}"]);
+        assert_eq!(build_argv(&t, "/a b"), vec!["idx", "/a b"]);
+    }
+
+    #[test]
+    fn first_positional_skips_double_dash_tokens() {
+        assert_eq!(first_positional(&argv_of(&["p", "--x", "/r"])), Some("/r"));
+        assert_eq!(
+            first_positional(&argv_of(&["p", "--ttl", "3650"])),
+            Some("3650")
+        );
+        assert_eq!(first_positional(&argv_of(&["p", "--x=1"])), None);
+        assert_eq!(first_positional(&argv_of(&[])), None);
+    }
+
+    #[test]
+    fn config_index_codebase_flags_only_is_misordered() {
+        let r = cfg_from(&[(
+            "ARIADNE_REFRESH_CMD",
+            "/nix/store/x/bin/index-codebase --ttl 3650",
+        )]);
+        assert_eq!(
+            r,
+            Err(RefreshConfigError::MisorderedRepo {
+                first: "3650".into()
+            })
+        );
+    }
+
+    #[test]
+    fn config_index_codebase_repo_last_is_misordered() {
+        let r = cfg_from(&[(
+            "ARIADNE_REFRESH_CMD",
+            "/nix/store/x/bin/index-codebase --ttl 3650 {repo}",
+        )]);
+        assert_eq!(
+            r,
+            Err(RefreshConfigError::MisorderedRepo {
+                first: "3650".into()
+            })
+        );
+    }
+
+    #[test]
+    fn config_index_codebase_repo_flag_is_misordered() {
+        let r = cfg_from(&[(
+            "ARIADNE_REFRESH_CMD",
+            "/nix/store/x/bin/index-codebase --repo={repo}",
+        )]);
+        assert_eq!(
+            r,
+            Err(RefreshConfigError::MisorderedRepo {
+                first: "<none>".into()
+            })
+        );
+    }
+
+    #[test]
+    fn config_index_codebase_repo_first_is_ok() {
+        let c = ok_cfg(&[(
+            "ARIADNE_REFRESH_CMD",
+            "/nix/store/x/bin/index-codebase {repo} --ttl 3650",
+        )]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn config_renamed_wrapper_only_warns() {
+        let c = ok_cfg(&[("ARIADNE_REFRESH_CMD", "/x/my-indexer --ttl 3650")]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn config_warns_index_codebase_without_ttl() {
+        let c = ok_cfg(&[("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo}")]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--ttl"));
+    }
+
+    #[test]
+    fn config_rejects_force_token() {
+        assert_eq!(
+            cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --force")]),
+            Err(RefreshConfigError::ForceNotAllowed)
+        );
+        assert!(cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --forced")]).is_ok());
+    }
+
+    #[test]
+    fn config_invalid_timeout_falls_back_with_warning() {
+        for bad in ["0", "abc", "301"] {
+            let c = ok_cfg(&[
+                ("ARIADNE_REFRESH_CMD", "x {repo}"),
+                ("ARIADNE_REFRESH_TIMEOUT_SECS", bad),
+            ]);
+            assert_eq!(c.timeout, Duration::from_secs(30), "{bad}");
+            assert_eq!(c.warnings.len(), 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn config_invalid_backoff_falls_back_with_warning() {
+        for bad in ["0", "x"] {
+            let c = ok_cfg(&[
+                ("ARIADNE_REFRESH_CMD", "x {repo}"),
+                ("ARIADNE_REFRESH_BACKOFF_SECS", bad),
+            ]);
+            assert_eq!(c.backoff, Duration::from_secs(600), "{bad}");
+            assert_eq!(c.warnings.len(), 1, "{bad}");
+        }
+    }
+
+    #[test]
+    fn config_debounce_zero_is_allowed() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "x {repo}"),
+            ("ARIADNE_REFRESH_DEBOUNCE_SECS", "0"),
+        ]);
+        assert_eq!(c.debounce, Duration::ZERO);
+        assert!(c.warnings.is_empty());
+    }
+
+    #[test]
+    fn config_meta_path_follows_ariadne_db_path() {
+        let c = ok_cfg(&[
+            ("ARIADNE_REFRESH_CMD", "x {repo}"),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.meta_path, PathBuf::from("/db.meta.json"));
+        let h = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x {repo}"), ("HOME", "/h")]);
+        assert_eq!(
+            h.meta_path,
+            PathBuf::from("/h/.local/share/ai-coding/codebase.lance.meta.json")
+        );
+    }
+
+    #[test]
+    fn config_warns_db_path_mismatch() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --db-path /other --ttl 3650",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--db-path"));
+    }
+
+    #[test]
+    fn config_db_path_match_no_warning() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --db-path /db --ttl 3650",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    fn matches_window(r: &Result<RefreshStatus, RefreshError>) -> bool {
+        matches!(
+            r,
+            Ok(RefreshStatus::BackedOff {
+                until: BackoffUntil::Window { .. }
+            })
+        )
+    }
+
+    const MANUAL: Result<RefreshStatus, RefreshError> = Ok(RefreshStatus::BackedOff {
+        until: BackoffUntil::ManualIndex,
+    });
+
     #[tokio::test]
-    async fn refresh_success() {
-        let r = CommandRefresher::new(sh("exit 0"), Duration::from_secs(5), Duration::ZERO);
-        assert_eq!(r.refresh("/r").await, Ok(()));
-        assert_eq!(NoRefresh.refresh("/r").await, Ok(()));
+    async fn refresh_success_returns_refreshed() {
+        let r = CommandRefresher::new(config(sh("exit 0"), Duration::from_secs(5), Duration::ZERO));
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(NoRefresh.refresh("/r").await, Ok(RefreshStatus::Refreshed));
     }
 
     #[tokio::test]
-    async fn refresh_failure_reports_error() {
-        let r = CommandRefresher::new(
+    async fn refresh_failure_reports_exit() {
+        let r = CommandRefresher::new(config(
             sh("echo oops >&2; exit 3"),
             Duration::from_secs(5),
             Duration::ZERO,
-        );
-        let err = r.refresh("/r").await.expect_err("fails");
-        assert!(err.contains("oops"));
+        ));
+        match r.refresh("/r").await {
+            Err(RefreshError::Exit { code, stderr_tail }) => {
+                assert_eq!(code, Some(3));
+                assert!(stderr_tail.contains("oops"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[tokio::test]
-    async fn refresh_spawn_failure_is_error() {
-        let r = CommandRefresher::new(
+    async fn refresh_spawn_failure_is_spawn_error() {
+        let r = CommandRefresher::new(config(
             vec!["/nonexistent/ariadne-cmd".to_string()],
             Duration::from_secs(5),
             Duration::ZERO,
-        );
-        assert!(r.refresh("/r").await.is_err());
-        let empty = CommandRefresher::new(Vec::new(), Duration::from_secs(5), Duration::ZERO);
+        ));
+        assert!(matches!(
+            r.refresh("/r").await,
+            Err(RefreshError::Spawn { .. })
+        ));
+        let empty =
+            CommandRefresher::new(config(Vec::new(), Duration::from_secs(5), Duration::ZERO));
         // an empty template still gets the repo appended, so it spawns `/r`
-        assert!(empty.refresh("/r").await.is_err());
+        assert!(matches!(
+            empty.refresh("/r").await,
+            Err(RefreshError::Spawn { .. })
+        ));
+        assert!(matches!(
+            run_command(&[], Duration::from_secs(1)).await,
+            Err(RefreshError::Spawn { .. })
+        ));
     }
 
     #[tokio::test]
-    async fn refresh_timeout() {
-        let r = CommandRefresher::new(sh("sleep 5"), Duration::from_millis(100), Duration::ZERO);
-        assert_eq!(r.refresh("/r").await, Err("timeout".to_string()));
+    async fn refresh_timeout_is_typed() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 5"),
+            Duration::from_millis(100),
+            Duration::ZERO,
+        ));
+        assert_eq!(
+            r.refresh("/r").await,
+            Err(RefreshError::Timeout {
+                after: Duration::from_millis(100)
+            })
+        );
+    }
+
+    #[test]
+    fn error_display_texts() {
+        assert_eq!(
+            RefreshError::Timeout {
+                after: Duration::from_secs(2)
+            }
+            .to_string(),
+            "timed out after 2s and was stopped"
+        );
+        assert_eq!(
+            RefreshError::Exit {
+                code: Some(3),
+                stderr_tail: "x".into()
+            }
+            .to_string(),
+            "exited with status 3: x"
+        );
+        assert_eq!(
+            RefreshError::Exit {
+                code: None,
+                stderr_tail: "x".into()
+            }
+            .to_string(),
+            "exited with signal: x"
+        );
+        assert_eq!(
+            RefreshError::Wait {
+                message: "m".into()
+            }
+            .to_string(),
+            "could not wait for refresh command: m"
+        );
+        assert_eq!(ceil_secs(Duration::from_millis(1)), 1);
+        assert_eq!(ceil_secs(Duration::ZERO), 1);
+        assert_eq!(ceil_secs(Duration::from_millis(2001)), 3);
     }
 
     #[test]
@@ -246,13 +1021,359 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn debounced_second_call_does_not_spawn() {
-        let r = CommandRefresher::new(
-            sh("exit 3"),
+    async fn debounced_second_success_reports_debounced() {
+        let r = CommandRefresher::new(config(
+            sh("exit 0"),
             Duration::from_secs(5),
             Duration::from_secs(60),
+        ));
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Debounced));
+    }
+
+    #[tokio::test]
+    async fn failure_trips_window_and_does_not_respawn() {
+        let dir = tempfile::tempdir().expect("dir");
+        let marker = dir.path().join("marker");
+        let r = CommandRefresher::new(config(
+            sh(&format!("echo x >> '{}'; exit 3", marker.display())),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert!(matches!(
+            r.refresh("/r").await,
+            Err(RefreshError::Exit { code: Some(3), .. })
+        ));
+        assert!(matches_window(&r.refresh("/r").await));
+        let lines = std::fs::read_to_string(&marker).expect("marker");
+        assert_eq!(lines.lines().count(), 1);
+    }
+
+    #[test]
+    fn backoff_window_blocks_then_expires() {
+        let b = Backoff::new(Duration::from_secs(600));
+        let now = Instant::now();
+        b.trip_window("/r", now);
+        assert_eq!(
+            b.check("/r", now + Duration::from_secs(59), None),
+            Some(BackoffUntil::Window {
+                remaining: Duration::from_secs(541)
+            })
         );
+        assert_eq!(b.check("/r", now + Duration::from_secs(601), None), None);
+        assert_eq!(b.check("/r", now, None), None);
+    }
+
+    #[test]
+    fn backoff_sticky_stays_past_window() {
+        let b = Backoff::new(Duration::from_secs(600));
+        let now = Instant::now();
+        b.trip_sticky("/a", Some("t0".into()));
+        assert!(b.is_sticky("/a"));
+        assert_eq!(
+            b.check("/a", now + Duration::from_secs(3600), Some("t0")),
+            Some(BackoffUntil::ManualIndex)
+        );
+    }
+
+    #[test]
+    fn backoff_sticky_clears_when_last_indexed_changes() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", Some("t0".into()));
+        assert_eq!(b.check("/a", Instant::now(), Some("t1")), None);
+        assert!(!b.is_sticky("/a"));
+    }
+
+    #[test]
+    fn backoff_sticky_clears_when_last_indexed_appears() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", None);
+        assert_eq!(b.check("/a", Instant::now(), Some("t1")), None);
+    }
+
+    #[test]
+    fn backoff_sticky_stays_when_last_indexed_missing() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", None);
+        assert_eq!(
+            b.check("/a", Instant::now(), None),
+            Some(BackoffUntil::ManualIndex)
+        );
+    }
+
+    #[test]
+    fn backoff_sticky_stays_on_read_failure() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_sticky("/a", Some("t0".into()));
+        assert_eq!(
+            b.check("/a", Instant::now(), None),
+            Some(BackoffUntil::ManualIndex)
+        );
+    }
+
+    #[test]
+    fn backoff_clear_unblocks() {
+        let b = Backoff::new(Duration::from_secs(600));
+        b.trip_window("/r", Instant::now());
+        b.clear("/r");
+        assert_eq!(b.check("/r", Instant::now(), None), None);
+    }
+
+    #[test]
+    fn backoff_is_per_repo() {
+        let b = Backoff::new(Duration::from_secs(600));
+        let now = Instant::now();
+        b.trip_window("/a", now);
+        assert!(b.check("/a", now, None).is_some());
+        assert_eq!(b.check("/b", now, None), None);
+    }
+
+    #[test]
+    fn last_indexed_at_reads_repo_entry() {
+        let meta = br#"{"repos":{"/a":{"lastIndexedAt":"t0","fileHashes":{}}}}"#;
+        assert_eq!(last_indexed_at(meta, "/a"), Some("t0".to_string()));
+    }
+
+    #[test]
+    fn last_indexed_at_missing_repo_is_none() {
+        let meta = br#"{"repos":{"/a":{"lastIndexedAt":"t0","fileHashes":{}}}}"#;
+        assert_eq!(last_indexed_at(meta, "/b"), None);
+    }
+
+    #[test]
+    fn last_indexed_at_garbled_is_none() {
+        assert_eq!(last_indexed_at(b"{ not json", "/a"), None);
+        assert_eq!(
+            last_indexed_at(br#"{"repos":{"/a":{"lastIndexedAt":5}}}"#, "/a"),
+            None
+        );
+    }
+
+    fn write_meta(path: &Path, entries: &[(&str, &str)]) {
+        let repos: serde_json::Map<String, serde_json::Value> = entries
+            .iter()
+            .map(|(repo, at)| {
+                (
+                    (*repo).to_string(),
+                    serde_json::json!({"lastIndexedAt": at, "fileHashes": {}}),
+                )
+            })
+            .collect();
+        let doc = serde_json::json!({ "repos": repos });
+        std::fs::write(path, doc.to_string()).expect("write meta");
+    }
+
+    /// A refresher whose first call for `/a` has timed out and tripped a sticky pause.
+    async fn timed_out_refresher(dir: &Path) -> (CommandRefresher, PathBuf, PathBuf) {
+        let meta = dir.join("meta.json");
+        let flag = dir.join("flag");
+        write_meta(&meta, &[("/a", "t0")]);
+        std::fs::write(&flag, "").expect("flag");
+        let mut c = config(
+            sh(&format!(
+                "if [ -e '{}' ]; then sleep 5; fi; exit 0",
+                flag.display()
+            )),
+            Duration::from_millis(300),
+            Duration::ZERO,
+        );
+        c.meta_path = meta.clone();
+        let r = CommandRefresher::new(c);
+        assert!(matches!(
+            r.refresh("/a").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        (r, meta, flag)
+    }
+
+    #[tokio::test]
+    async fn timeout_then_manual_index_reenables_refresh() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (r, meta, flag) = timed_out_refresher(dir.path()).await;
+        assert_eq!(r.refresh("/a").await, MANUAL);
+        std::fs::remove_file(&flag).expect("rm flag");
+        write_meta(&meta, &[("/a", "t1")]);
+        assert_eq!(r.refresh("/a").await, Ok(RefreshStatus::Refreshed));
+    }
+
+    #[tokio::test]
+    async fn sticky_survives_meta_write_for_other_repo() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (r, meta, flag) = timed_out_refresher(dir.path()).await;
+        std::fs::remove_file(&flag).expect("rm flag");
+        write_meta(&meta, &[("/a", "t0"), ("/b", "t9")]);
+        assert_eq!(r.refresh("/a").await, MANUAL);
+    }
+
+    #[tokio::test]
+    async fn sticky_stays_paused_on_garbled_meta() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (r, meta, _flag) = timed_out_refresher(dir.path()).await;
+        std::fs::write(&meta, "{ not json").expect("garble");
+        assert_eq!(r.refresh("/a").await, MANUAL);
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_other_repo_is_busy() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 1"),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        let (a, b) = tokio::join!(r.refresh("/a"), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            r.refresh("/b").await
+        });
+        assert_eq!(a, Ok(RefreshStatus::Refreshed));
+        assert_eq!(b, Ok(RefreshStatus::Busy));
+        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
+    }
+
+    fn heartbeat_script(hb: &Path) -> String {
+        format!(
+            "(i=0; while :; do i=$((i+1)); echo $i > '{}'; sleep 0.2; done) & sleep 30",
+            hb.display()
+        )
+    }
+
+    fn read_hb(hb: &Path) -> Option<u64> {
+        std::fs::read_to_string(hb).ok()?.trim().parse().ok()
+    }
+
+    async fn wait_for_heartbeat(hb: &Path) {
+        for _ in 0..50 {
+            if read_hb(hb).is_some_and(|v| v >= 2) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("heartbeat never advanced");
+    }
+
+    /// The heartbeat advanced before the kill, and no longer changes after it.
+    async fn assert_heartbeat_ran_then_stopped(hb: &Path) {
+        let v1 = read_hb(hb).expect("heartbeat file exists");
+        assert!(v1 >= 2, "heartbeat only reached {v1}");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(read_hb(hb), Some(v1), "process group is still running");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_whole_process_group() {
+        let dir = tempfile::tempdir().expect("dir");
+        let hb = dir.path().join("hb");
+        let r = CommandRefresher::new(config(
+            sh(&heartbeat_script(&hb)),
+            Duration::from_secs(2),
+            Duration::ZERO,
+        ));
+        assert!(matches!(
+            r.refresh("/r").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        assert_heartbeat_ran_then_stopped(&hb).await;
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_promptly() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 30"),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        ));
+        let start = Instant::now();
         assert!(r.refresh("/r").await.is_err());
-        assert_eq!(r.refresh("/r").await, Ok(()));
+        assert!(start.elapsed() < Duration::from_secs(7));
+    }
+
+    #[tokio::test]
+    async fn timeout_releases_lock_after_kill() {
+        let dir = tempfile::tempdir().expect("dir");
+        let flag = dir.path().join("flag");
+        std::fs::write(&flag, "").expect("flag");
+        let r = CommandRefresher::new(config(
+            sh(&format!(
+                "if [ -e '{}' ]; then sleep 30; fi; exit 0",
+                flag.display()
+            )),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        ));
+        assert!(matches!(
+            r.refresh("/a").await,
+            Err(RefreshError::Timeout { .. })
+        ));
+        std::fs::remove_file(&flag).expect("rm flag");
+        assert_eq!(r.refresh("/b").await, Ok(RefreshStatus::Refreshed));
+    }
+
+    #[tokio::test]
+    async fn dropped_refresh_kills_process_group() {
+        let dir = tempfile::tempdir().expect("dir");
+        let hb = dir.path().join("hb");
+        let r = std::sync::Arc::new(CommandRefresher::new(config(
+            sh(&heartbeat_script(&hb)),
+            Duration::from_secs(30),
+            Duration::ZERO,
+        )));
+        let task = {
+            let r = r.clone();
+            tokio::spawn(async move { r.refresh("/r").await })
+        };
+        wait_for_heartbeat(&hb).await;
+        task.abort();
+        assert!(task.await.is_err());
+        assert_heartbeat_ran_then_stopped(&hb).await;
+    }
+
+    #[tokio::test]
+    async fn background_child_does_not_block_success() {
+        let r = CommandRefresher::new(config(
+            sh("sleep 5 & exit 0"),
+            Duration::from_secs(10),
+            Duration::ZERO,
+        ));
+        let start = Instant::now();
+        assert_eq!(r.refresh("/r").await, Ok(RefreshStatus::Refreshed));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn hint_command_renders_configured_argv() {
+        let r = CommandRefresher::new(config(
+            argv_of(&[
+                "index-codebase",
+                "{repo}",
+                "--db-path",
+                "/tmp/x y",
+                "--ttl",
+                "3650",
+            ]),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert_eq!(
+            r.hint_command("/r"),
+            Some("index-codebase /r --db-path '/tmp/x y' --ttl 3650".to_string())
+        );
+    }
+
+    #[test]
+    fn hint_command_appends_repo_like_build_argv() {
+        let r = CommandRefresher::new(config(
+            argv_of(&["idx", "--quiet"]),
+            Duration::from_secs(5),
+            Duration::ZERO,
+        ));
+        assert_eq!(r.hint_command("/r"), Some("idx --quiet /r".to_string()));
+        assert_eq!(NoRefresh.hint_command("/r"), None);
+    }
+
+    #[test]
+    fn reason_names_each_failure() {
+        let t = RefreshError::Timeout {
+            after: Duration::from_secs(1),
+        };
+        assert_eq!(t.reason(), "timed out");
     }
 }

@@ -2,6 +2,8 @@
 
 use ariadne_store::reader::CodeHit;
 
+use crate::refresh::{ceil_secs, BackoffUntil, RefreshError, RefreshStatus};
+
 /// Render hits as `### [i] path:start-end (kind: name)` blocks joined by `---` rules.
 ///
 /// A symbol without a kind renders as ` (name)`; the TS CLI printed
@@ -38,10 +40,74 @@ pub fn no_index_message(repo: &str) -> String {
     format!("NO_INDEX: {repo} not vectorized - use grep or run index-codebase")
 }
 
+/// Quote one shell token: bare when it only has safe characters, else `'...'`.
+///
+/// A leading `=` is quoted because zsh expands `=word` to a command path.
+pub fn shell_quote(token: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "/._+:,@%=-".contains(c);
+    if !token.is_empty() && !token.starts_with('=') && token.chars().all(safe) {
+        token.to_string()
+    } else {
+        format!("'{}'", token.replace('\'', "'\\''"))
+    }
+}
+
+/// The documented manual refresh command for `repo`.
+pub fn default_hint_command(repo: &str) -> String {
+    format!("index-codebase {} --ttl 3650", shell_quote(repo))
+}
+
+/// One-line notice for a refresh that failed or is paused; `None` when the
+/// refresh needs no notice.
+///
+/// `cmd` is the command the operator should run to update the index. A note is
+/// only shown for a warm repo, never in front of a `NO_INDEX:` reply, and the
+/// hit format that follows it is unchanged.
+pub fn refresh_note(
+    repo: &str,
+    result: &Result<RefreshStatus, RefreshError>,
+    cmd: &str,
+) -> Option<String> {
+    let tail = format!(
+        "results below come from the existing index and may be stale. To update it, run: {cmd}"
+    );
+    match result {
+        Err(RefreshError::Timeout { after }) => Some(format!(
+            "NOTE: index refresh for {repo} timed out after {}s and was stopped; automatic refresh for this repo is paused until the index has been rebuilt manually or ariadne restarts; {tail}",
+            after.as_secs().max(1)
+        )),
+        Err(e) => Some(format!(
+            "NOTE: index refresh for {repo} failed ({}); {tail}",
+            e.reason()
+        )),
+        Ok(RefreshStatus::BackedOff {
+            until: BackoffUntil::Window { remaining },
+        }) => Some(format!(
+            "NOTE: index refresh for {repo} is paused for {}s after a failed refresh; {tail}",
+            ceil_secs(*remaining)
+        )),
+        Ok(RefreshStatus::BackedOff {
+            until: BackoffUntil::ManualIndex,
+        }) => Some(format!(
+            "NOTE: index refresh for {repo} is paused until the index has been rebuilt manually or ariadne restarts (the last refresh timed out); {tail}"
+        )),
+        Ok(RefreshStatus::Refreshed | RefreshStatus::Debounced | RefreshStatus::Busy) => None,
+    }
+}
+
+/// Put `note` and a blank line in front of `body`.
+pub fn with_note(note: Option<&str>, body: String) -> String {
+    match note {
+        Some(n) => format!("{n}\n\n{body}"),
+        None => body,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ariadne_store::record::CodeRecord;
+    use std::time::Duration;
 
     fn hit(name: Option<&str>, kind: Option<&str>, text: &str) -> CodeHit {
         CodeHit {
@@ -105,6 +171,151 @@ mod tests {
         assert_eq!(
             no_index_message("/r"),
             "NO_INDEX: /r not vectorized - use grep or run index-codebase"
+        );
+    }
+
+    #[test]
+    fn shell_quote_plain_token_unchanged() {
+        assert_eq!(shell_quote("--ttl=3650"), "--ttl=3650");
+        assert_eq!(shell_quote("/nix/store/a-b/bin/x"), "/nix/store/a-b/bin/x");
+    }
+
+    #[test]
+    fn shell_quote_token_with_space() {
+        assert_eq!(shell_quote("/a b"), "'/a b'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn shell_quote_single_quote() {
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn shell_quote_leading_equals_is_quoted() {
+        assert_eq!(shell_quote("=foo"), "'=foo'");
+    }
+
+    #[test]
+    fn default_hint_quotes_repo() {
+        assert_eq!(
+            default_hint_command("/a b"),
+            "index-codebase '/a b' --ttl 3650"
+        );
+    }
+
+    const CMD: &str = "index-codebase /r --ttl 3650";
+    const TAIL: &str = "results below come from the existing index and may be stale. To update it, run: index-codebase /r --ttl 3650";
+
+    fn note(result: &Result<RefreshStatus, RefreshError>) -> Option<String> {
+        refresh_note("/r", result, CMD)
+    }
+
+    #[test]
+    fn refresh_note_timeout_text() {
+        let r = Err(RefreshError::Timeout {
+            after: Duration::from_secs(30),
+        });
+        assert_eq!(
+            note(&r),
+            Some(format!(
+                "NOTE: index refresh for /r timed out after 30s and was stopped; automatic refresh for this repo is paused until the index has been rebuilt manually or ariadne restarts; {TAIL}"
+            ))
+        );
+    }
+
+    #[test]
+    fn refresh_note_failed_exit_text() {
+        let r = Err(RefreshError::Exit {
+            code: Some(3),
+            stderr_tail: "secret".into(),
+        });
+        assert_eq!(
+            note(&r),
+            Some(format!(
+                "NOTE: index refresh for /r failed (exit status 3); {TAIL}"
+            ))
+        );
+        let signal = Err(RefreshError::Exit {
+            code: None,
+            stderr_tail: String::new(),
+        });
+        assert_eq!(
+            note(&signal),
+            Some(format!(
+                "NOTE: index refresh for /r failed (terminated by signal); {TAIL}"
+            ))
+        );
+    }
+
+    #[test]
+    fn refresh_note_spawn_text() {
+        let r = Err(RefreshError::Spawn {
+            message: "no such file".into(),
+        });
+        assert_eq!(
+            note(&r),
+            Some(format!(
+                "NOTE: index refresh for /r failed (command could not be started); {TAIL}"
+            ))
+        );
+        let w = Err(RefreshError::Wait {
+            message: "x".into(),
+        });
+        assert_eq!(
+            note(&w),
+            Some(format!(
+                "NOTE: index refresh for /r failed (command could not be awaited); {TAIL}"
+            ))
+        );
+    }
+
+    #[test]
+    fn refresh_note_window_text() {
+        let r = Ok(RefreshStatus::BackedOff {
+            until: BackoffUntil::Window {
+                remaining: Duration::from_millis(1500),
+            },
+        });
+        assert_eq!(
+            note(&r),
+            Some(format!(
+                "NOTE: index refresh for /r is paused for 2s after a failed refresh; {TAIL}"
+            ))
+        );
+    }
+
+    #[test]
+    fn refresh_note_sticky_text() {
+        let r = Ok(RefreshStatus::BackedOff {
+            until: BackoffUntil::ManualIndex,
+        });
+        assert_eq!(
+            note(&r),
+            Some(format!(
+                "NOTE: index refresh for /r is paused until the index has been rebuilt manually or ariadne restarts (the last refresh timed out); {TAIL}"
+            ))
+        );
+    }
+
+    #[test]
+    fn refresh_note_none_for_ok_statuses() {
+        for status in [
+            RefreshStatus::Refreshed,
+            RefreshStatus::Debounced,
+            RefreshStatus::Busy,
+        ] {
+            assert_eq!(note(&Ok(status)), None);
+        }
+    }
+
+    #[test]
+    fn with_note_prepends_with_blank_line() {
+        assert_eq!(with_note(Some("NOTE: x"), "body".into()), "NOTE: x\n\nbody");
+        assert_eq!(with_note(None, "body".into()), "body");
+        assert_eq!(
+            with_note(Some("NOTE: x"), render_hits(&[])),
+            "NOTE: x\n\nNo results found."
         );
     }
 }
