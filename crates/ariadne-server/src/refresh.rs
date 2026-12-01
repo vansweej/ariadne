@@ -481,6 +481,54 @@ impl Backoff {
     }
 }
 
+/// Longer than any refresh run can hold the lock (max timeout plus reap bound).
+const BUSY_ESCALATE_AFTER: Duration = Duration::from_secs(MAX_TIMEOUT_SECS + REAP_BOUND.as_secs());
+
+/// Tracks how long the cross-process refresh lock has been busy without
+/// interruption; in memory, per process; a poisoned mutex fails open.
+pub struct BusyWatch {
+    after: Duration,
+    since: Mutex<Option<Instant>>,
+}
+
+impl BusyWatch {
+    /// Create a watch that escalates once the lock has been busy for `after`.
+    pub fn new(after: Duration) -> Self {
+        Self {
+            after,
+            since: Mutex::new(None),
+        }
+    }
+
+    /// Record a busy lock at `now`. Returns how long the streak has lasted once
+    /// it reaches the bound, otherwise `None`.
+    pub fn note_busy(&self, now: Instant) -> Option<Duration> {
+        let Ok(mut since) = self.since.lock() else {
+            return None;
+        };
+        let start = *since.get_or_insert(now);
+        let held = now.saturating_duration_since(start);
+        (held >= self.after).then_some(held)
+    }
+
+    /// End the current busy streak.
+    pub fn clear(&self) {
+        if let Ok(mut since) = self.since.lock() {
+            *since = None;
+        }
+    }
+}
+
+/// Stderr line for a refresh lock that has stayed busy past the bound.
+pub fn busy_lock_message(lock: &Path, held_for: Duration) -> String {
+    format!(
+        "every refresh attempt for {}s found refresh lock {} busy; if no index run is active, a leftover process holds it (check: lsof {})",
+        held_for.as_secs(),
+        lock.display(),
+        lock.display()
+    )
+}
+
 /// Refresher that runs an external command.
 pub struct CommandRefresher {
     argv: Vec<String>,
@@ -491,6 +539,7 @@ pub struct CommandRefresher {
     lock_path: PathBuf,
     // in-process fast path; the flock on `lock_path` excludes other processes
     lock: tokio::sync::Mutex<()>,
+    busy: BusyWatch,
 }
 
 /// Exclusive, non-blocking `flock` on the refresh lock file; released when
@@ -549,6 +598,7 @@ impl CommandRefresher {
             meta_path: config.meta_path,
             lock_path: config.lock_path,
             lock: tokio::sync::Mutex::new(()),
+            busy: BusyWatch::new(BUSY_ESCALATE_AFTER),
         }
     }
 
@@ -720,8 +770,16 @@ impl Refresher for CommandRefresher {
             return Ok(RefreshStatus::Busy);
         };
         let file_lock = match RefreshLock::try_acquire(&self.lock_path) {
-            Ok(Some(lock)) => lock,
-            Ok(None) => return Ok(RefreshStatus::Busy),
+            Ok(Some(lock)) => {
+                self.busy.clear();
+                lock
+            }
+            Ok(None) => {
+                if let Some(held) = self.busy.note_busy(Instant::now()) {
+                    eprintln!("ariadne: {}", busy_lock_message(&self.lock_path, held));
+                }
+                return Ok(RefreshStatus::Busy);
+            }
             Err(e) => {
                 self.backoff.trip_window(repo, Instant::now());
                 return Err(e);
@@ -1561,6 +1619,51 @@ mod tests {
             message: "m".into(),
         };
         assert_eq!(lock.reason(), "refresh lock could not be taken");
+    }
+
+    #[test]
+    fn busy_watch_escalates_after_bound() {
+        let w = BusyWatch::new(Duration::from_secs(305));
+        let t0 = Instant::now();
+        assert_eq!(w.note_busy(t0), None);
+        assert_eq!(w.note_busy(t0 + Duration::from_secs(304)), None);
+        assert_eq!(
+            w.note_busy(t0 + Duration::from_secs(306)),
+            Some(Duration::from_secs(306))
+        );
+        assert_eq!(
+            w.note_busy(t0 + Duration::from_secs(400)),
+            Some(Duration::from_secs(400))
+        );
+    }
+
+    #[test]
+    fn busy_watch_clear_resets_streak() {
+        let w = BusyWatch::new(Duration::from_secs(305));
+        let t0 = Instant::now();
+        assert_eq!(w.note_busy(t0), None);
+        w.clear();
+        assert_eq!(w.note_busy(t0 + Duration::from_secs(400)), None);
+        assert_eq!(
+            w.note_busy(t0 + Duration::from_secs(706)),
+            Some(Duration::from_secs(306))
+        );
+    }
+
+    #[test]
+    fn busy_lock_message_text() {
+        assert_eq!(
+            busy_lock_message(Path::new("/d.refresh.lock"), Duration::from_secs(306)),
+            "every refresh attempt for 306s found refresh lock /d.refresh.lock busy; if no index run is active, a leftover process holds it (check: lsof /d.refresh.lock)"
+        );
+    }
+
+    #[test]
+    fn busy_escalate_after_exceeds_max_run() {
+        assert_eq!(
+            BUSY_ESCALATE_AFTER,
+            Duration::from_secs(MAX_TIMEOUT_SECS) + REAP_BOUND
+        );
     }
 
     #[test]
