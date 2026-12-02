@@ -1,0 +1,27 @@
+[
+  {
+    "env": { "XDG_DATA_HOME": "/xdg", "HOME": "/home/u" },
+    "data_dir": "/xdg/ariadne/data/ariadne",
+    "db_path": "/xdg/ariadne/data/ariadne/codebase.lance"
+  },
+  {
+    "env": { "XDG_DATA_HOME": "", "HOME": "/home/u" },
+    "data_dir": "/home/u/.local/share/ariadne/data/ariadne",
+    "db_path": "/home/u/.local/share/ariadne/data/ariadne/codebase.lance"
+  },
+  {
+    "env": { "HOME": "/home/u" },
+    "data_dir": "/home/u/.local/share/ariadne/data/ariadne",
+    "db_path": "/home/u/.local/share/ariadne/data/ariadne/codebase.lance"
+  },
+  {
+    "env": { "HOME": "" },
+    "data_dir": "./data/ariadne",
+    "db_path": "./data/ariadne/codebase.lance"
+  },
+  {
+    "env": {},
+    "data_dir": "./data/ariadne",
+    "db_path": "./data/ariadne/codebase.lance"
+  }
+]
