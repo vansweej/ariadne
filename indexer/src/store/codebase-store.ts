@@ -135,8 +135,6 @@ export class CodebaseStore {
       readonly embeddings: readonly EmbeddingResult[];
     }[],
   ): Promise<void> {
-    const table = await this.table();
-    const rows: CodebaseRow[] = [];
     const filesByRepo = new Map<string, string[]>();
 
     for (const file of files) {
@@ -154,6 +152,17 @@ export class CodebaseStore {
       await this.deleteFilesByPaths(repoId, paths);
     }
 
+    await this.addFiles(files);
+  }
+
+  /**
+   * Insert chunks for files in one table write WITHOUT deleting their existing
+   * rows first. Only for files known to have no rows (the indexer uses it for
+   * files its meta has never seen); otherwise use {@link upsertFiles}.
+   */
+  async addFiles(files: Parameters<CodebaseStore["upsertFiles"]>[0]): Promise<void> {
+    const table = await this.table();
+    const rows: CodebaseRow[] = [];
     const indexedAt = new Date().toISOString();
     for (const file of files) {
       for (const [index, chunk] of file.chunks.entries()) {

@@ -41,6 +41,23 @@ export class TotalExclusionError extends Error {
   }
 }
 
+/**
+ * Thrown when {@link IndexCodebaseOptions.signal} aborts a run. Rows and meta
+ * written by earlier checkpoints are kept and consistent.
+ */
+export class IndexInterruptedError extends Error {
+  constructor() {
+    super("Indexing was interrupted; progress up to the last checkpoint was saved.");
+    this.name = "IndexInterruptedError";
+  }
+}
+
+/** Default number of re-indexed files per checkpoint. */
+export const DEFAULT_CHECKPOINT_FILES = 200;
+
+/** Default maximum time between checkpoints, in milliseconds. */
+export const DEFAULT_CHECKPOINT_MS = 60_000;
+
 // ── public types ──────────────────────────────────────────────────────────────
 
 /** Options for {@link indexCodebase}. */
@@ -88,6 +105,21 @@ export interface IndexCodebaseOptions {
   readonly model?: string;
   /** Override the manifest path. Default: `${store.dbPath}.${store.tableName}.manifest.json`. */
   readonly manifestPath?: string;
+  /**
+   * Flush queued rows plus a meta checkpoint after this many re-indexed files,
+   * so a killed run keeps its progress. Default: {@link DEFAULT_CHECKPOINT_FILES}.
+   */
+  readonly checkpointEvery?: number;
+  /**
+   * Also flush once this many milliseconds passed since the last flush.
+   * Default: {@link DEFAULT_CHECKPOINT_MS}.
+   */
+  readonly checkpointMs?: number;
+  /**
+   * Checked between files: when aborted, queued rows are flushed and
+   * {@link IndexInterruptedError} is thrown.
+   */
+  readonly signal?: AbortSignal;
 }
 
 /** Result returned by {@link indexCodebase}. */
@@ -156,10 +188,10 @@ interface GlobalMeta {
  * 1. Discovers all indexable files via `git ls-files`.
  * 2. Checks per-file SHA-256 hashes against the stored meta to skip unchanged files.
  * 3. Chunks changed/new files (tree-sitter if a grammar is installed, fallback otherwise).
- * 4. Embeds the chunks and upserts them into the store.
+ * 4. Embeds the chunks and writes them in checkpoints (meta hash blanked first).
  * 5. Deletes store rows for files removed from the repo since the last run.
  * 6. Runs a TTL + dead-repo purge sweep.
- * 7. Writes the updated meta file.
+ * 7. Writes the final meta file (atomically) with the new `lastIndexedAt`.
  *
  * ## Staleness detection
  * A global meta JSON (`${store.dbPath}.meta.json` by default) tracks the
@@ -177,7 +209,8 @@ interface GlobalMeta {
  * @param repoPath - Absolute path to the repository root (becomes `repoId`).
  * @param options  - Optional overrides.
  * @throws If `repoPath` is not a git repository (propagated from `discoverFiles`).
- * @throws {TreeSitterRuntimeError} If the tree-sitter runtime cannot be initialised (before any row or meta write; the store table may already have been opened or created).
+ * @throws {TreeSitterRuntimeError} If the tree-sitter runtime cannot be initialised; files queued since the last checkpoint are discarded, earlier checkpoints stay consistent.
+ * @throws {IndexInterruptedError} If `options.signal` aborts the run (after a final flush).
  */
 export async function indexCodebase(
   embedder: Embedder,
@@ -188,6 +221,8 @@ export async function indexCodebase(
 ): Promise<IndexCodebaseResult> {
   const { force = false, ttlDays, maxFileSizeBytes = 100_000, excludeGlobs = [] } = options;
   const metaPath = options.metaPath ?? `${store.dbPath}.meta.json`;
+  const checkpointEvery = options.checkpointEvery ?? DEFAULT_CHECKPOINT_FILES;
+  const checkpointMs = options.checkpointMs ?? DEFAULT_CHECKPOINT_MS;
   const repoId = realpathSync(repoPath);
 
   // Always load the existing meta: `force` only bypasses the per-file hash
@@ -240,9 +275,57 @@ export async function indexCodebase(
   let fallbackCount = 0;
   let embeddedChunkCount = 0;
   const newFileHashes: Record<string, string> = {};
-  const pendingUpserts: Parameters<CodebaseStore["upsertFiles"]>[0][number][] = [];
+  let pendingUpserts: Parameters<CodebaseStore["upsertFiles"]>[0][number][] = [];
+  let pendingHashes: Record<string, string> = {};
+  // Hashes whose rows are durable (flushed) or untouched; checkpoints persist them.
+  // An empty hash marks a file whose rows may be partial: the next run redoes it.
+  const durableHashes: Record<string, string> = { ...existingRepoMeta.fileHashes };
+  const runStartedAt = new Date().toISOString();
+  // Checkpoints keep the previous lastIndexedAt (only a completed run moves it);
+  // a repo seen for the first time gets the run start, never an empty string.
+  const checkpointIndexedAt = existingRepoMeta.lastIndexedAt || runStartedAt;
+  let lastFlush = Date.now();
+
+  const writeRepoMeta = async (fileHashes: Record<string, string>): Promise<void> => {
+    const checkpoint: GlobalMeta = {
+      repos: {
+        ...globalMeta.repos,
+        [repoId]: { lastIndexedAt: checkpointIndexedAt, fileHashes },
+      },
+    };
+    await writeFileAtomic(metaPath, JSON.stringify(checkpoint, null, 2));
+  };
+
+  // Blank-hash-first: queued files get an empty hash in the meta before their
+  // rows are written, so a run killed mid-write deletes and redoes them. Only
+  // files the meta already knew can have rows, so new files skip the delete.
+  const flush = async (): Promise<void> => {
+    lastFlush = Date.now();
+    if (pendingUpserts.length === 0) return;
+    const replaced = Object.keys(pendingHashes).filter((p) => Object.hasOwn(durableHashes, p));
+    for (const pendingPath of Object.keys(pendingHashes)) {
+      durableHashes[pendingPath] = "";
+    }
+    await writeRepoMeta(durableHashes);
+    await store.deleteFilesByPaths(repoId, replaced);
+    await store.addFiles(pendingUpserts);
+    Object.assign(durableHashes, pendingHashes);
+    await writeRepoMeta(durableHashes);
+    pendingUpserts = [];
+    pendingHashes = {};
+  };
+
+  // A repo the meta has never seen should have no rows; a lost meta file could
+  // leave some, so clear them once and let new files skip the per-file delete.
+  if (globalMeta.repos[repoId] === undefined) {
+    await store.deleteRepo(repoId);
+  }
 
   for (const filePath of filesToIndex) {
+    if (options.signal?.aborted) {
+      await flush();
+      throw new IndexInterruptedError();
+    }
     const absolutePath = resolveFilePath(repoPath, filePath);
     const file = Bun.file(absolutePath);
 
@@ -269,11 +352,9 @@ export async function indexCodebase(
       continue;
     }
 
-    // Chunk → embed → queue for one bulk store write after discovery.
     const language = detectLanguage(filePath);
-    // A TreeSitterRuntimeError propagates from here. That is safe by design:
-    // every row write (upsertFiles, deletes, touch, purge) and the meta write
-    // happen AFTER this loop, so an aborted run leaves rows and meta untouched.
+    // A TreeSitterRuntimeError propagates from here and discards the queued
+    // (unflushed) files; rows and meta from earlier checkpoints stay consistent.
     const { chunks, strategy } = await chunkFileDetailed(pool, repoId, filePath, content, language);
     if (strategy === "tree-sitter") {
       treeSitterCount += 1;
@@ -285,24 +366,25 @@ export async function indexCodebase(
     embeddedChunkCount += chunks.length;
     const embeddings = await embedder.embedBatch(chunks.map((c) => c.text));
     pendingUpserts.push({ repoId, filePath, chunks, embeddings });
+    pendingHashes[filePath] = hash;
 
     newFileHashes[filePath] = hash;
     indexed.push(filePath);
+
+    if (pendingUpserts.length >= checkpointEvery || Date.now() - lastFlush >= checkpointMs) {
+      await flush();
+    }
   }
 
-  await store.upsertFiles(pendingUpserts);
+  await flush();
 
   // Delete chunks for files that no longer appear in the (filtered) repo set.
   // Files that become newly excluded by .ai-coding-ignore also fall out of
   // discoveredSet here, so they are removed just like deleted/gitignored files —
   // this is the delete-loop that enforces ignore > keep for previously-indexed rows.
-  const deleted: string[] = [];
-  for (const prevFile of Object.keys(existingRepoMeta.fileHashes)) {
-    if (!discoveredSet.has(prevFile)) {
-      await store.deleteFile(repoId, prevFile);
-      deleted.push(prevFile);
-    }
-  }
+  const deleted = Object.keys(existingRepoMeta.fileHashes).filter((f) => !discoveredSet.has(f));
+  // One batched delete instead of one Lance commit per removed file.
+  await store.deleteFilesByPaths(repoId, deleted);
 
   const now = new Date().toISOString();
 

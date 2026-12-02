@@ -9,7 +9,7 @@ import type { Embedder, EmbeddingResult } from "../embeddings";
 import { type ParserPool, TreeSitterRuntimeError } from "../chunking/parser-pool";
 import { CodebaseStore } from "../store/codebase-store";
 import { ManifestError } from "../store/manifest";
-import { TotalExclusionError, indexCodebase } from "./index-codebase";
+import { IndexInterruptedError, TotalExclusionError, indexCodebase } from "./index-codebase";
 
 // ── mock helpers ──────────────────────────────────────────────────────────────
 
@@ -503,6 +503,97 @@ describe("indexCodebase", () => {
     });
 
     expect(result.deleted).toEqual(["src/gone.ts"]);
+  });
+
+  it("keeps checkpointed progress when a run is interrupted", async () => {
+    await createFile(repoDir, "a.ts", "export const a = 1;\n");
+    await createFile(repoDir, "b.ts", "export const b = 2;\n");
+    await createFile(repoDir, "c.ts", "export const c = 3;\n");
+    const controller = new AbortController();
+    const aborting: Embedder = {
+      ...embedder,
+      embedBatch: async (texts) => {
+        controller.abort();
+        return embedder.embedBatch(texts);
+      },
+    };
+
+    await expect(
+      indexCodebase(aborting, store, pool, repoDir, {
+        metaPath,
+        ttlDays: 3650,
+        checkpointEvery: 1,
+        signal: controller.signal,
+      }),
+    ).rejects.toBeInstanceOf(IndexInterruptedError);
+
+    const meta = JSON.parse(await readFile(metaPath, "utf8")) as {
+      repos: Record<string, { lastIndexedAt: string; fileHashes: Record<string, string> }>;
+    };
+    const entry = meta.repos[realpathSync(repoDir)];
+    expect(entry?.lastIndexedAt).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(Object.keys(entry?.fileHashes ?? {})).toHaveLength(1);
+    expect(await store.countRows()).toBeGreaterThan(0);
+
+    const resumed = await indexCodebase(embedder, store, pool, repoDir, {
+      metaPath,
+      ttlDays: 3650,
+    });
+    expect(resumed.skipped).toHaveLength(1);
+    expect(resumed.indexed).toHaveLength(2);
+  });
+
+  it("blanks a file's hash before replacing its rows", async () => {
+    await createFile(repoDir, "a.ts", "export const a = 1;\n");
+    await indexCodebase(embedder, store, pool, repoDir, { metaPath, ttlDays: 3650 });
+    await writeFile(join(repoDir, "a.ts"), "export const a = 2;\n");
+    const failing = new CodebaseStore(dbDir);
+    failing.addFiles = async () => {
+      throw new Error("killed mid-write");
+    };
+
+    await expect(
+      indexCodebase(embedder, failing, pool, repoDir, { metaPath, ttlDays: 3650 }),
+    ).rejects.toThrow("killed mid-write");
+
+    const meta = JSON.parse(await readFile(metaPath, "utf8")) as {
+      repos: Record<string, { fileHashes: Record<string, string> }>;
+    };
+    expect(meta.repos[realpathSync(repoDir)]?.fileHashes["a.ts"]).toBe("");
+
+    const rerun = await indexCodebase(embedder, store, pool, repoDir, {
+      metaPath,
+      ttlDays: 3650,
+    });
+    expect(rerun.indexed).toEqual(["a.ts"]);
+  });
+
+  it("skips row deletes for files the meta has never seen", async () => {
+    await createFile(repoDir, "a.ts", "export const a = 1;\n");
+    const deletes: string[] = [];
+    const original = store.deleteFilesByPaths.bind(store);
+    store.deleteFilesByPaths = async (repoId, paths) => {
+      deletes.push(...paths);
+      await original(repoId, paths);
+    };
+
+    await indexCodebase(embedder, store, pool, repoDir, { metaPath, ttlDays: 3650 });
+    expect(deletes).toEqual([]);
+
+    await writeFile(join(repoDir, "a.ts"), "export const a = 2;\n");
+    await indexCodebase(embedder, store, pool, repoDir, { metaPath, ttlDays: 3650 });
+    expect(deletes).toEqual(["a.ts"]);
+  });
+
+  it("clears a repo's rows first when the meta has never seen it", async () => {
+    await createFile(repoDir, "a.ts", "export const a = 1;\n");
+    await indexCodebase(embedder, store, pool, repoDir, { metaPath, ttlDays: 3650 });
+    const rows = await store.countRows();
+    const lostMeta = join(dbDir, "lost.meta.json");
+
+    await indexCodebase(embedder, store, pool, repoDir, { metaPath: lostMeta, ttlDays: 3650 });
+
+    expect(await store.countRows()).toBe(rows);
   });
 
   it("stamps a manifest when a model is given and leaves no temp files", async () => {
