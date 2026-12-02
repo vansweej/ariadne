@@ -95,14 +95,18 @@ export async function purgeRepo(store: CodebaseStore, repoId: string): Promise<v
  *                      paths are exempt from the TTL sweep. `null` means no
  *                      exemptions.
  * @param ttlDays     - TTL in days (default: {@link DEFAULT_TTL_DAYS}).
+ * @param purgeDead   - Also run the global dead-repo sweep (step 2). Default
+ *                      `false`: a repo on an unmounted volume must not be wiped
+ *                      by an index run of another repo.
  */
 export async function runPostIndexPurge(
   store: CodebaseStore,
   repoId: string,
   keepMatcher: Ignore | null = null,
   ttlDays: number = DEFAULT_TTL_DAYS,
+  purgeDead = false,
 ): Promise<PurgeResult> {
   const staleBefore = await purgeStale(store, repoId, keepMatcher, ttlDays);
-  const deadRepos = await purgeDeadRepos(store);
+  const deadRepos: readonly string[] = purgeDead ? await purgeDeadRepos(store) : [];
   return { staleBefore, deadRepos };
 }

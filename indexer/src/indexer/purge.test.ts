@@ -234,13 +234,23 @@ describe("runPostIndexPurge", () => {
     expect(await store.countRows()).toBe(0);
   });
 
-  it("purges dead repos in addition to stale rows", async () => {
+  it("purges dead repos in addition to stale rows when asked", async () => {
     const deadRepo = "/nonexistent/repo/for/post/purge";
     await store.upsertFile(deadRepo, "x.ts", [makeChunk(deadRepo, "x.ts")], [makeEmbedding()]);
 
-    const result = await runPostIndexPurge(store, tmpDir, null, 3650); // keep fresh rows, only purge dead
+    // keep fresh rows, only purge dead (opt-in)
+    const result = await runPostIndexPurge(store, tmpDir, null, 3650, true);
     expect(result.deadRepos).toContain(deadRepo);
     expect(await store.countRows()).toBe(0);
+  });
+
+  it("leaves dead repos alone by default", async () => {
+    const deadRepo = "/nonexistent/repo/for/default/purge";
+    await store.upsertFile(deadRepo, "x.ts", [makeChunk(deadRepo, "x.ts")], [makeEmbedding()]);
+
+    const result = await runPostIndexPurge(store, tmpDir, null, 3650);
+    expect(result.deadRepos).toEqual([]);
+    expect(await store.countRows()).toBe(1);
   });
 
   it("only TTL-purges rows for the requested repo", async () => {

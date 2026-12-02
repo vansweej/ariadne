@@ -505,6 +505,33 @@ describe("indexCodebase", () => {
     expect(result.deleted).toEqual(["src/gone.ts"]);
   });
 
+  it("purges other dead repos only with purgeDead", async () => {
+    const dead = "/nonexistent/dead/repo/for/index";
+    await createFile(repoDir, "src/main.ts", "const x = 1;\n");
+    await indexCodebase(embedder, store, pool, repoDir, { metaPath, ttlDays: 3650 });
+    const chunk = {
+      repoId: dead,
+      filePath: "x.ts",
+      symbolName: null,
+      symbolKind: null,
+      text: "x",
+      chunkIndex: 0,
+      startLine: 1,
+      endLine: 1,
+    };
+    await store.upsertFile(dead, "x.ts", [chunk], [{ vector: new Float32Array(DIMS).fill(0.1) }]);
+
+    const plain = await indexCodebase(embedder, store, pool, repoDir, { metaPath, ttlDays: 3650 });
+    expect(plain.deadRepos).toEqual([]);
+
+    const purged = await indexCodebase(embedder, store, pool, repoDir, {
+      metaPath,
+      ttlDays: 3650,
+      purgeDead: true,
+    });
+    expect(purged.deadRepos).toEqual([dead]);
+  });
+
   it("keeps checkpointed progress when a run is interrupted", async () => {
     await createFile(repoDir, "a.ts", "export const a = 1;\n");
     await createFile(repoDir, "b.ts", "export const b = 2;\n");

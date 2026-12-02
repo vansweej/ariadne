@@ -120,6 +120,11 @@ export interface IndexCodebaseOptions {
    * {@link IndexInterruptedError} is thrown.
    */
   readonly signal?: AbortSignal;
+  /**
+   * Also delete every repo whose root path no longer exists (global dead-repo
+   * purge). Default: `false`, so only this repo's TTL sweep runs.
+   */
+  readonly purgeDead?: boolean;
 }
 
 /** Result returned by {@link indexCodebase}. */
@@ -190,7 +195,7 @@ interface GlobalMeta {
  * 3. Chunks changed/new files (tree-sitter if a grammar is installed, fallback otherwise).
  * 4. Embeds the chunks and writes them in checkpoints (meta hash blanked first).
  * 5. Deletes store rows for files removed from the repo since the last run.
- * 6. Runs a TTL + dead-repo purge sweep.
+ * 6. Runs this repo's TTL sweep (plus the global dead-repo purge with `purgeDead`).
  * 7. Writes the final meta file (atomically) with the new `lastIndexedAt`.
  *
  * ## Staleness detection
@@ -391,8 +396,14 @@ export async function indexCodebase(
   // Refresh rows that survived the index/delete loop, including hash-skipped files.
   await store.touchRepo(repoId, now);
 
-  // Post-index purge (current-repo TTL sweep + global dead-repo cleanup)
-  const purgeResult: PurgeResult = await runPostIndexPurge(store, repoId, keepMatcher, ttlDays);
+  // Post-index purge (current-repo TTL sweep; global dead-repo cleanup only with purgeDead)
+  const purgeResult: PurgeResult = await runPostIndexPurge(
+    store,
+    repoId,
+    keepMatcher,
+    ttlDays,
+    options.purgeDead ?? false,
+  );
 
   // Persist updated meta
   const updatedMeta: GlobalMeta = {
