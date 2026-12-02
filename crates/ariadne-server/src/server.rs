@@ -73,6 +73,11 @@ fn text(body: String) -> CallToolResult {
     CallToolResult::success(vec![Content::text(body)])
 }
 
+/// A tool-level error reply: shown to the caller, unlike a protocol error.
+fn tool_error(body: String) -> CallToolResult {
+    CallToolResult::error(vec![Content::text(body)])
+}
+
 #[tool_router]
 impl AriadneServer {
     /// Create a server; `reader` is `None` when no store exists yet.
@@ -110,6 +115,9 @@ impl AriadneServer {
         let Some(reader) = &self.reader else {
             return Ok(text(no_index_message(&label)));
         };
+        if let Err(e) = reader.ensure_searchable() {
+            return Ok(tool_error(format!("ERROR: {e}")));
+        }
         let repo = args.workspace.as_ref().map(|_| label.as_str());
         let mut note: Option<String> = None;
         if let Some(repo) = repo {
@@ -162,6 +170,9 @@ impl AriadneServer {
                     "db_path": self.db_path,
                     "table": self.table,
                     "dim": reader.dim(),
+                    "embed_model": reader.embed_model(),
+                    "manifest": reader.manifest(),
+                    "search_error": reader.ensure_searchable().err().map(|e| e.to_string()),
                     "repos": repos,
                 })
             }
@@ -169,6 +180,9 @@ impl AriadneServer {
                 "db_path": self.db_path,
                 "table": self.table,
                 "dim": null,
+                "embed_model": null,
+                "manifest": null,
+                "search_error": null,
                 "repos": [],
             }),
         };
@@ -206,6 +220,7 @@ mod tests {
     use crate::refresh::{NoRefresh, RefreshError};
     use ariadne_store::config::StoreConfig;
     use ariadne_store::embed::FakeEmbedder;
+    use ariadne_store::manifest::manifest_path_for;
     use ariadne_store::record::CodeRecord;
     use arrow_array::types::Float32Type;
     use arrow_array::{
@@ -630,6 +645,42 @@ mod tests {
         assert!(v["dim"].is_null());
         assert_eq!(v["repos"], serde_json::json!([]));
         assert_eq!(v["db_path"], "/none");
+    }
+
+    #[tokio::test]
+    async fn search_refuses_model_mismatch_and_status_reports_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = dir.path().join("db.lance");
+        std::fs::create_dir_all(&db).expect("mkdir");
+        seed(&db, &[record("/r", 0)]).await;
+        let manifest_json = r#"{"model":"other-model","dim":4,"schema_version":1}"#;
+        std::fs::write(manifest_path_for(&db, "codebase"), manifest_json).expect("manifest");
+        let db_path = db.to_string_lossy().to_string();
+        let cfg = StoreConfig::from_env(&|k| (k == "ARIADNE_DB_PATH").then(|| db_path.clone()));
+        let reader = CodebaseReader::open(&cfg).await.expect("open");
+        let server = AriadneServer::new(
+            Some(Arc::new(reader)),
+            Arc::new(FakeEmbedder { dim: 4 }),
+            Arc::new(NoRefresh),
+            db_path,
+            "codebase".to_string(),
+        );
+        let reply = server
+            .search(Parameters(args("q", None)))
+            .await
+            .expect("search");
+        assert_eq!(reply.is_error, Some(true));
+        let reply_text = body(&reply);
+        assert!(reply_text.contains("other-model"), "{reply_text}");
+        assert!(reply_text.contains("nomic-embed-text"), "{reply_text}");
+        let r = server
+            .status(Parameters(StatusArgs {}))
+            .await
+            .expect("status");
+        let v: serde_json::Value = serde_json::from_str(&body(&r)).expect("json");
+        assert_eq!(v["manifest"]["model"], "other-model");
+        assert_eq!(v["embed_model"], "nomic-embed-text");
+        assert!(v["search_error"].is_string());
     }
 
     #[test]

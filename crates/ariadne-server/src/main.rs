@@ -17,7 +17,12 @@ async fn main() -> anyhow::Result<()> {
     let cfg = StoreConfig::from_env(&get_env);
     let reader = if cfg.db_path.exists() {
         match CodebaseReader::open(&cfg).await {
-            Ok(r) => Some(Arc::new(r)),
+            Ok(r) => {
+                for w in r.warnings() {
+                    eprintln!("ariadne: {w}");
+                }
+                Some(Arc::new(r))
+            }
             Err(StoreError::MissingTable { table }) => {
                 eprintln!("ariadne: table `{table}` not found; serving NO_INDEX replies");
                 None

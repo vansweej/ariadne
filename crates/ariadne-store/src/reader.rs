@@ -12,6 +12,7 @@ use serde::Serialize;
 
 use crate::config::StoreConfig;
 use crate::error::{StoreError, StoreResult};
+use crate::manifest::{check_manifest, manifest_path_for, missing_manifest_warning, read_manifest};
 use crate::record::CodeRecord;
 use crate::schema::{read_embedding_width, VECTOR_COLUMN};
 use crate::sql::sql_quote;
@@ -43,10 +44,17 @@ pub struct CodebaseReader {
     conn: Connection,
     table_name: String,
     dim: usize,
+    embed_model: String,
+    manifest: Option<crate::manifest::Manifest>,
+    mismatch: Option<String>,
+    warnings: Vec<String>,
 }
 
 impl CodebaseReader {
-    /// Open the store; fails with `MissingTable` if the table is absent.
+    /// Open the store; fails with `MissingTable` if the table is absent, with
+    /// `BadManifest` if the manifest is unreadable and with `ManifestMismatch`
+    /// if its `schema_version` is newer than this reader. An incompatible model
+    /// or an older `schema_version` only disables `search` (`ensure_searchable`).
     pub async fn open(cfg: &StoreConfig) -> StoreResult<Self> {
         let uri = cfg.db_path.to_string_lossy().to_string();
         let conn = lancedb::connect(&uri).execute().await?;
@@ -58,11 +66,57 @@ impl CodebaseReader {
         }
         let table = conn.open_table(&cfg.table).execute().await?;
         let dim = read_embedding_width(&table).await?;
+        let manifest_path = manifest_path_for(&cfg.db_path, &cfg.table);
+        let manifest = read_manifest(&manifest_path)?;
+        let mut warnings = Vec::new();
+        let mut mismatch = None;
+        match &manifest {
+            Some(found) => {
+                let check = check_manifest(found, dim, &cfg.embed_model)?;
+                warnings.extend(check.warning);
+                mismatch = check.mismatch;
+            }
+            None => warnings.push(missing_manifest_warning(&manifest_path)),
+        }
+        if let Some(reason) = &mismatch {
+            warnings.push(format!("search is disabled: {reason}"));
+        }
         Ok(Self {
             conn,
             table_name: cfg.table.clone(),
             dim,
+            embed_model: cfg.embed_model.clone(),
+            manifest,
+            mismatch,
+            warnings,
         })
+    }
+
+    /// Non-fatal problems found while opening (missing manifest, width drift,
+    /// disabled search).
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// The store manifest read at open; `None` for stores without one.
+    pub fn manifest(&self) -> Option<&crate::manifest::Manifest> {
+        self.manifest.as_ref()
+    }
+
+    /// The configured embedding model (`ARIADNE_EMBED_MODEL`).
+    pub fn embed_model(&self) -> &str {
+        &self.embed_model
+    }
+
+    /// Fails with `ManifestMismatch` when the manifest rules out searching
+    /// with the configured model (see `check_manifest`).
+    pub fn ensure_searchable(&self) -> StoreResult<()> {
+        match &self.mismatch {
+            Some(reason) => Err(StoreError::ManifestMismatch {
+                reason: reason.clone(),
+            }),
+            None => Ok(()),
+        }
     }
 
     /// Width of the stored embeddings.
@@ -101,6 +155,7 @@ impl CodebaseReader {
         repo_id: Option<&str>,
         limit: usize,
     ) -> StoreResult<Vec<CodeHit>> {
+        self.ensure_searchable()?;
         if vector.len() != self.dim {
             return Err(StoreError::DimMismatch {
                 store: self.dim,
@@ -306,6 +361,108 @@ mod tests {
         assert_eq!(st[0].last_indexed_at, "2026-02-01T00:00:00Z");
         assert_eq!(st[1].repo_id, "/r/b");
         assert_eq!(st[1].chunks, 1);
+    }
+
+    async fn seeded_db(dir: &Path) -> std::path::PathBuf {
+        let db = dir.join("db.lance");
+        std::fs::create_dir_all(&db).expect("mkdir");
+        seed(&db, &rows()).await;
+        db
+    }
+
+    fn write_manifest(db: &Path, model: &str, dim: usize, schema_version: u32) {
+        let manifest = crate::manifest::Manifest {
+            model: model.to_string(),
+            dim,
+            schema_version,
+        };
+        let body = serde_json::to_string(&manifest).expect("json");
+        std::fs::write(manifest_path_for(db, "codebase"), body).expect("write manifest");
+    }
+
+    #[tokio::test]
+    async fn open_without_manifest_warns() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        let r = CodebaseReader::open(&cfg(&db)).await.expect("open");
+        assert_eq!(r.warnings().len(), 1);
+        assert!(r.warnings()[0].contains("no manifest"));
+        assert!(r.manifest().is_none());
+    }
+
+    #[tokio::test]
+    async fn open_with_matching_manifest_has_no_warnings() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        write_manifest(&db, "nomic-embed-text", 4, 1);
+        let r = CodebaseReader::open(&cfg(&db)).await.expect("open");
+        assert!(r.warnings().is_empty());
+        assert!(r.ensure_searchable().is_ok());
+        assert_eq!(r.manifest().map(|m| m.dim), Some(4));
+    }
+
+    #[tokio::test]
+    async fn open_accepts_tagged_model() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        write_manifest(&db, "nomic-embed-text:v1.5", 4, 1);
+        let r = CodebaseReader::open(&cfg(&db)).await.expect("open");
+        assert!(r.ensure_searchable().is_ok());
+    }
+
+    #[tokio::test]
+    async fn model_mismatch_disables_search_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        write_manifest(&db, "other-model", 4, 1);
+        let r = CodebaseReader::open(&cfg(&db)).await.expect("open");
+        assert_eq!(r.embed_model(), "nomic-embed-text");
+        let warned = r.warnings().iter().any(|w| w.contains("disabled"));
+        assert!(warned);
+        let err = r.search(&[1.0, 0.0, 0.0, 0.0], None, 3).await.err();
+        assert!(matches!(err, Some(StoreError::ManifestMismatch { .. })));
+        assert_eq!(r.status().await.expect("status").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn open_rejects_newer_schema_version() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        write_manifest(&db, "nomic-embed-text", 4, 2);
+        let err = CodebaseReader::open(&cfg(&db)).await.err();
+        assert!(matches!(err, Some(StoreError::ManifestMismatch { .. })));
+    }
+
+    #[tokio::test]
+    async fn older_schema_version_disables_search_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        write_manifest(&db, "nomic-embed-text", 4, 0);
+        let r = CodebaseReader::open(&cfg(&db)).await.expect("open");
+        let searchable = r.ensure_searchable();
+        assert!(matches!(
+            searchable,
+            Err(StoreError::ManifestMismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn open_rejects_garbled_manifest() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        std::fs::write(manifest_path_for(&db, "codebase"), "{").expect("write");
+        let err = CodebaseReader::open(&cfg(&db)).await.err();
+        assert!(matches!(err, Some(StoreError::BadManifest { .. })));
+    }
+
+    #[tokio::test]
+    async fn open_warns_when_manifest_dim_differs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = seeded_db(dir.path()).await;
+        write_manifest(&db, "nomic-embed-text", 768, 1);
+        let r = CodebaseReader::open(&cfg(&db)).await.expect("open");
+        assert_eq!(r.dim(), 4);
+        assert!(r.warnings()[0].contains("differs"));
     }
 
     #[tokio::test]
