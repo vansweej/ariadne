@@ -61,7 +61,7 @@ prefix only and should fall back to grep. The repo label is `(global)` when no
 | `ARIADNE_EMBED_MODEL` | `nomic-embed-text` |
 | `ARIADNE_OLLAMA_URL` | `http://127.0.0.1:11434` |
 | `ARIADNE_EMBED_TIMEOUT_SECS` | `60` |
-| `ARIADNE_REFRESH_CMD` | empty (no refresh); whitespace-split, no shell (`sh -c '...'` is not supported); `{repo}` placeholder, repo appended if absent; for `index-codebase` the repo must be the first positional (`index-codebase {repo} --ttl 3650`), otherwise refresh is disabled; renamed wrappers only get a warning; `--force` disables refresh (forced runs are manual-only); a `--db-path VALUE` or `--db-path=VALUE` different from `ARIADNE_DB_PATH`, or a `--db-path` without a value, triggers a warning; without `--db-path` the indexer inherits `ARIADNE_DB_PATH` from ariadne's environment; the indexer refuses to write the pre-M4 store `~/.local/share/ai-coding/codebase.lance` (exit 3) |
+| `ARIADNE_REFRESH_CMD` | empty (no refresh); whitespace-split, no shell (`sh -c '...'` is not supported); `{repo}` placeholder, repo appended if absent; for `index-codebase` the repo must be the first positional (`index-codebase {repo} --ttl 3650`), otherwise refresh is disabled; renamed wrappers only get a warning; `--force`, `--purge-dead`, `--purge-only` and `--purge-repo` (also as `--name=value`) disable refresh (forced runs and purges are manual-only); a `--db-path VALUE` or `--db-path=VALUE` different from `ARIADNE_DB_PATH`, or a `--db-path` without a value, triggers a warning; without `--db-path` the indexer inherits `ARIADNE_DB_PATH` from ariadne's environment; the indexer refuses to write the pre-M4 store `~/.local/share/ai-coding/codebase.lance` (exit 3) |
 | `ARIADNE_REFRESH_TIMEOUT_SECS` | `30` (1..=300); on expiry the whole process group is SIGKILLed and reaped; refresh for that repo is then paused until that repo's `lastIndexedAt` in `<db>.meta.json` changes (a completed index run of that repo) or ariadne restarts |
 | `ARIADNE_REFRESH_DEBOUNCE_SECS` | `30`; `0` disables |
 | `ARIADNE_REFRESH_BACKOFF_SECS` | `600` (1..=86400); per-repo pause after a failed (non-timeout) refresh; in memory |
@@ -154,6 +154,9 @@ existing index if the refresh did not succeed.
 - **`--force`.** A `--force` token in the template disables refresh entirely: a forced
   run re-embeds every file and would hold the refresh lock for minutes, and a timed one
   would be killed and pause the repo. Forced runs are manual-only.
+- **Purges.** `--purge-dead`, `--purge-only` and `--purge-repo` tokens (also in the
+  `--name=value` form) disable refresh too: a refresh must only touch the refreshed
+  repo, and purges are manual-only.
 
 ## Single-writer rule
 

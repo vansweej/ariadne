@@ -205,6 +205,15 @@ pub enum RefreshConfigError {
         "--force is not allowed in ARIADNE_REFRESH_CMD (refresh runs are timed and may be killed; forced runs are manual-only)"
     )]
     ForceNotAllowed,
+    /// The template contains a purge token (`--purge-dead`, `--purge-only`,
+    /// `--purge-repo`, also as `--name=value`).
+    #[error(
+        "{flag} is not allowed in ARIADNE_REFRESH_CMD (a refresh must only touch the refreshed repo; purges are manual-only)"
+    )]
+    PurgeNotAllowed {
+        /// The rejected token.
+        flag: String,
+    },
     /// `index-codebase` would not receive the repo as its first positional.
     #[error(
         "index-codebase would take {first:?} as the repo; use `index-codebase {{repo}} --ttl 3650`"
@@ -256,6 +265,15 @@ fn parse_secs(
     }
 }
 
+/// Indexer purge modes, which a refresh must never run.
+const PURGE_FLAGS: [&str; 3] = ["--purge-dead", "--purge-only", "--purge-repo"];
+
+/// True for an indexer purge token, alone or as `--name=value`.
+fn is_purge_token(token: &str) -> bool {
+    let name = token.split_once('=').map_or(token, |(flag, _)| flag);
+    PURGE_FLAGS.contains(&name)
+}
+
 fn check_order(argv: &[String], warnings: &mut Vec<String>) -> Result<(), RefreshConfigError> {
     let built = build_argv(argv, SENTINEL);
     let first = first_positional(&built);
@@ -302,6 +320,11 @@ impl RefreshConfig {
         }
         if argv.iter().any(|a| a == "--force") {
             return Err(RefreshConfigError::ForceNotAllowed);
+        }
+        if let Some(token) = argv.iter().find(|a| is_purge_token(a)) {
+            return Err(RefreshConfigError::PurgeNotAllowed {
+                flag: token.to_string(),
+            });
         }
         let mut warnings = Vec::new();
         check_order(&argv, &mut warnings)?;
@@ -1034,6 +1057,26 @@ mod tests {
             Err(RefreshConfigError::ForceNotAllowed)
         );
         assert!(cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --forced")]).is_ok());
+    }
+
+    #[test]
+    fn config_rejects_purge_tokens() {
+        for token in ["--purge-dead", "--purge-only", "--purge-repo"] {
+            let cmd = format!("x {{repo}} {token}");
+            assert_eq!(
+                cfg_from(&[("ARIADNE_REFRESH_CMD", cmd.as_str())]),
+                Err(RefreshConfigError::PurgeNotAllowed {
+                    flag: token.to_string()
+                }),
+                "{token}"
+            );
+        }
+        let eq = cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --purge-repo=/r")]);
+        assert!(matches!(
+            eq,
+            Err(RefreshConfigError::PurgeNotAllowed { .. })
+        ));
+        assert!(cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --purged")]).is_ok());
     }
 
     #[test]
