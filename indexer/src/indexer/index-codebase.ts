@@ -7,7 +7,9 @@ import { detectLanguage } from "../discovery/detect-language";
 
 import { discoverFiles, resolveFilePath } from "../discovery/discover-files";
 import { IGNORE_FILE, KEEP_FILE, loadMatcher, readPatterns } from "../discovery/pattern-config";
+import { writeFileAtomic } from "../store/atomic-write";
 import type { CodebaseStore } from "../store/codebase-store";
+import { ensureManifest, manifestPathFor } from "../store/manifest";
 import { type PurgeResult, runPostIndexPurge } from "./purge";
 
 // ── errors ────────────────────────────────────────────────────────────────────
@@ -78,6 +80,14 @@ export interface IndexCodebaseOptions {
    * matcher (repeatable `--exclude` CLI flags feed this).
    */
   readonly excludeGlobs?: readonly string[];
+  /**
+   * Embedding model recorded in the store manifest. When set, the manifest
+   * next to the database is checked (and stamped when absent) after the
+   * store is opened and before any row is written. Default: no manifest.
+   */
+  readonly model?: string;
+  /** Override the manifest path. Default: `${store.dbPath}.${store.tableName}.manifest.json`. */
+  readonly manifestPath?: string;
 }
 
 /** Result returned by {@link indexCodebase}. */
@@ -215,6 +225,13 @@ export async function indexCodebase(
   const dims = await embedder.dimensions;
   await store.open(dims);
 
+  if (options.model !== undefined) {
+    const manifestPath = options.manifestPath ?? manifestPathFor(store.dbPath, store.tableName);
+    const width = await store.vectorWidth();
+    const stamped = await ensureManifest(manifestPath, options.model, width, dims);
+    if (!stamped.ok) throw stamped.error;
+  }
+
   const indexed: string[] = [];
   const skipped: string[] = [];
   const oversized: string[] = [];
@@ -305,7 +322,7 @@ export async function indexCodebase(
       },
     },
   };
-  await Bun.write(metaPath, JSON.stringify(updatedMeta, null, 2));
+  await writeFileAtomic(metaPath, JSON.stringify(updatedMeta, null, 2));
 
   return {
     repoId,

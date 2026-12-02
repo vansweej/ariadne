@@ -353,6 +353,25 @@ export class CodebaseStore {
     return table.countRows();
   }
 
+  /**
+   * Width of the stored `vector` column, read from the table schema.
+   *
+   * @throws If the table has no fixed-size `vector` column.
+   */
+  async vectorWidth(): Promise<number> {
+    const table = await this.table();
+    const schema = await table.schema();
+    const type: unknown = schema.fields.find((field) => field.name === "vector")?.type;
+    if (typeof type !== "object" || type === null || !("listSize" in type)) {
+      throw new Error(`table ${this.tableName} has no fixed-size vector column`);
+    }
+    const { listSize } = type;
+    if (typeof listSize !== "number") {
+      throw new Error(`table ${this.tableName} has no fixed-size vector column`);
+    }
+    return listSize;
+  }
+
   private async table(): Promise<NonNullable<typeof this._table>> {
     if (this._table === undefined) {
       throw new Error("CodebaseStore not opened. Call open() before using the store.");

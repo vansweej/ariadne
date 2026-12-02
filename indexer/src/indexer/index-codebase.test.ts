@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { realpathSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,7 @@ import type { Embedder, EmbeddingResult } from "../embeddings";
 
 import { type ParserPool, TreeSitterRuntimeError } from "../chunking/parser-pool";
 import { CodebaseStore } from "../store/codebase-store";
+import { ManifestError } from "../store/manifest";
 import { TotalExclusionError, indexCodebase } from "./index-codebase";
 
 // ── mock helpers ──────────────────────────────────────────────────────────────
@@ -502,6 +503,46 @@ describe("indexCodebase", () => {
     });
 
     expect(result.deleted).toEqual(["src/gone.ts"]);
+  });
+
+  it("stamps a manifest when a model is given and leaves no temp files", async () => {
+    await createFile(repoDir, "src/main.ts", "const x = 1;\n");
+    const manifestPath = join(dbDir, "test.manifest.json");
+
+    await indexCodebase(embedder, store, pool, repoDir, {
+      metaPath,
+      manifestPath,
+      model: "nomic-embed-text",
+      ttlDays: 3650,
+    });
+
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as Record<string, unknown>;
+    expect(manifest).toEqual({ model: "nomic-embed-text", dim: DIMS, schema_version: 1 });
+    expect(readdirSync(dbDir).filter((name) => name.includes(".tmp-"))).toEqual([]);
+  });
+
+  it("refuses to write embeddings of a model other than the manifest's", async () => {
+    await createFile(repoDir, "src/main.ts", "const x = 1;\n");
+    const manifestPath = join(dbDir, "test.manifest.json");
+    await indexCodebase(embedder, store, pool, repoDir, {
+      metaPath,
+      manifestPath,
+      model: "a",
+      ttlDays: 3650,
+    });
+    const rowsBefore = await store.countRows();
+    await writeFile(join(repoDir, "src/main.ts"), "const x = 2;\n");
+
+    await expect(
+      indexCodebase(embedder, store, pool, repoDir, {
+        metaPath,
+        manifestPath,
+        model: "b",
+        ttlDays: 3650,
+      }),
+    ).rejects.toBeInstanceOf(ManifestError);
+
+    expect(await store.countRows()).toBe(rowsBefore);
   });
 
   // ── error propagation ────────────────────────────────────────────────────────
