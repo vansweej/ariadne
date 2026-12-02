@@ -3,6 +3,7 @@
 pub mod config;
 pub mod embed;
 pub mod error;
+pub mod manifest;
 pub mod reader;
 pub mod record;
 pub mod schema;

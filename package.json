@@ -1,0 +1,12 @@
+{
+  "name": "ariadne-workspace",
+  "private": true,
+  "scripts": {
+    "typecheck": "cd indexer && bunx tsc --noEmit",
+    "lint": "biome check .",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "1.9.4"
+  }
+}

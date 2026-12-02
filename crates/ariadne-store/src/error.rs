@@ -32,6 +32,20 @@ pub enum StoreError {
         /// Width of the query vector.
         query: usize,
     },
+    /// The store manifest exists but cannot be parsed.
+    #[error("bad manifest {path}: {reason}")]
+    BadManifest {
+        /// Manifest file path.
+        path: String,
+        /// Why parsing failed.
+        reason: String,
+    },
+    /// The store manifest rejects this reader's configuration.
+    #[error("manifest mismatch: {reason}")]
+    ManifestMismatch {
+        /// What does not match.
+        reason: String,
+    },
     /// Embedding the query failed.
     #[error("embed error: {reason}")]
     Embed {

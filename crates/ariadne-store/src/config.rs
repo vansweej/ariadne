@@ -27,8 +27,8 @@ fn non_empty(get_env: &dyn Fn(&str) -> Option<String>, key: &str) -> Option<Stri
 ///
 /// Order: `XDG_DATA_HOME/<app>/data/<app>`, then (Windows only)
 /// `LOCALAPPDATA/<app>/data/<app>`, then `HOME/.local/share/<app>/data/<app>`,
-/// then `./data/<app>`. This is the shared shape; it is not used as the M1
-/// default (see [`legacy_db_path`]).
+/// then `./data/<app>`. [`default_db_path`] builds the store default on it; the
+/// TS indexer mirrors this rule (shared fixture `fixtures/default-paths.json`).
 pub fn resolve_data_dir(app: &str, get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     if let Some(xdg) = non_empty(get_env, "XDG_DATA_HOME") {
         return PathBuf::from(xdg).join(app).join("data").join(app);
@@ -48,12 +48,22 @@ pub fn resolve_data_dir(app: &str, get_env: &dyn Fn(&str) -> Option<String>) -> 
     PathBuf::from(".").join("data").join(app)
 }
 
-/// Default location of the TS-written codebase store.
+/// Directory name of the codebase store inside the data directory.
+pub const DB_DIR_NAME: &str = "codebase.lance";
+
+/// Default store: `resolve_data_dir("ariadne")` joined with [`DB_DIR_NAME`].
 ///
-/// Mirrors TS `codebase-store.ts`, which uses `homedir()` only, so only `HOME`
-/// is read. It deliberately does NOT honour `AI_CODING_CODEBASE_DB` (the TS CLI
-/// ignores it too, passing `--db-path` defaulting to `DEFAULT_CODEBASE_DB_PATH`);
-/// `ARIADNE_DB_PATH` is the only override.
+/// This is the source of truth for the path rule; the indexer computes the
+/// same default (`indexer/src/config.ts`), pinned by `fixtures/default-paths.json`.
+pub fn default_db_path(get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    resolve_data_dir("ariadne", get_env).join(DB_DIR_NAME)
+}
+
+/// Pre-M4 location of the store written by the ai-coding indexer.
+///
+/// Only `HOME` is read (the old TS store used `homedir()`). No longer a
+/// default; kept so migration and rollback docs and tests can name it.
+/// `AI_CODING_CODEBASE_DB` is never honoured.
 pub fn legacy_db_path(get_env: &dyn Fn(&str) -> Option<String>) -> PathBuf {
     let base = non_empty(get_env, "HOME").map_or_else(|| PathBuf::from("."), PathBuf::from);
     base.join(".local")
@@ -81,7 +91,7 @@ impl StoreConfig {
     /// Build a config from `ARIADNE_*` variables; empty values count as unset.
     pub fn from_env(get_env: &dyn Fn(&str) -> Option<String>) -> Self {
         let db_path = non_empty(get_env, "ARIADNE_DB_PATH")
-            .map_or_else(|| legacy_db_path(get_env), PathBuf::from);
+            .map_or_else(|| default_db_path(get_env), PathBuf::from);
         let table =
             non_empty(get_env, "ARIADNE_TABLE").unwrap_or_else(|| DEFAULT_TABLE.to_string());
         let embed_model = non_empty(get_env, "ARIADNE_EMBED_MODEL")
@@ -200,7 +210,7 @@ mod tests {
         assert_eq!(c.embed_timeout, DEFAULT_EMBED_TIMEOUT);
         assert_eq!(
             c.db_path,
-            PathBuf::from("/h/.local/share/ai-coding/codebase.lance")
+            PathBuf::from("/h/.local/share/ariadne/data/ariadne/codebase.lance")
         );
     }
 
@@ -229,5 +239,29 @@ mod tests {
         let m = env(&[("ARIADNE_EMBED_TIMEOUT_SECS", "")]);
         let c = StoreConfig::from_env(&|k| m.get(k).cloned());
         assert_eq!(c.embed_timeout, DEFAULT_EMBED_TIMEOUT);
+    }
+
+    #[test]
+    fn default_paths_match_shared_fixture() {
+        let raw = include_str!("../fixtures/default-paths.json");
+        let cases: Vec<serde_json::Value> = serde_json::from_str(raw).expect("fixture");
+        assert!(!cases.is_empty());
+        for case in &cases {
+            let vars: HashMap<String, String> = case["env"]
+                .as_object()
+                .expect("env object")
+                .iter()
+                .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string()))
+                .collect();
+            let get = |k: &str| vars.get(k).cloned();
+            let data_dir = case["data_dir"].as_str().expect("data_dir");
+            let db_path = case["db_path"].as_str().expect("db_path");
+            assert_eq!(
+                resolve_data_dir("ariadne", &get),
+                PathBuf::from(data_dir),
+                "{case}"
+            );
+            assert_eq!(default_db_path(&get), PathBuf::from(db_path), "{case}");
+        }
     }
 }

@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ariadne_store::config::{legacy_db_path, StoreConfig};
+use ariadne_store::config::StoreConfig;
 use async_trait::async_trait;
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
@@ -168,8 +168,9 @@ pub fn build_argv(template: &[String], repo: &str) -> Vec<String> {
 
 /// First argument after the program that does not start with `--`.
 ///
-/// Mirrors how the TS indexer picks its repo (`cli.ts:57`): option values are
-/// not skipped, so `--ttl 3650 /repo` takes `3650` as the repo.
+/// Deliberately stricter than the indexer (`indexer/src/indexer/args.ts`, which
+/// skips option values): the legacy ai-coding CLI took this token as the repo,
+/// so requiring the repo first is correct for both.
 pub fn first_positional(argv: &[String]) -> Option<&str> {
     argv.iter()
         .skip(1)
@@ -179,7 +180,8 @@ pub fn first_positional(argv: &[String]) -> Option<&str> {
 
 /// Path of the indexer's staleness metadata for `db_path`.
 ///
-/// Mirrors `index-codebase.ts:180`: the db path with `.meta.json` appended.
+/// Mirrors `metaPath` in `indexer/src/indexer/index-codebase.ts`: the db path
+/// with `.meta.json` appended.
 pub fn meta_path_for(db_path: &Path) -> PathBuf {
     let mut s: OsString = db_path.as_os_str().to_os_string();
     s.push(".meta.json");
@@ -203,6 +205,15 @@ pub enum RefreshConfigError {
         "--force is not allowed in ARIADNE_REFRESH_CMD (refresh runs are timed and may be killed; forced runs are manual-only)"
     )]
     ForceNotAllowed,
+    /// The template contains a purge token (`--purge-dead`, `--purge-only`,
+    /// `--purge-repo`, also as `--name=value`).
+    #[error(
+        "{flag} is not allowed in ARIADNE_REFRESH_CMD (a refresh must only touch the refreshed repo; purges are manual-only)"
+    )]
+    PurgeNotAllowed {
+        /// The rejected token.
+        flag: String,
+    },
     /// `index-codebase` would not receive the repo as its first positional.
     #[error(
         "index-codebase would take {first:?} as the repo; use `index-codebase {{repo}} --ttl 3650`"
@@ -254,6 +265,15 @@ fn parse_secs(
     }
 }
 
+/// Indexer purge modes, which a refresh must never run.
+const PURGE_FLAGS: [&str; 3] = ["--purge-dead", "--purge-only", "--purge-repo"];
+
+/// True for an indexer purge token, alone or as `--name=value`.
+fn is_purge_token(token: &str) -> bool {
+    let name = token.split_once('=').map_or(token, |(flag, _)| flag);
+    PURGE_FLAGS.contains(&name)
+}
+
 fn check_order(argv: &[String], warnings: &mut Vec<String>) -> Result<(), RefreshConfigError> {
     let built = build_argv(argv, SENTINEL);
     let first = first_positional(&built);
@@ -301,34 +321,29 @@ impl RefreshConfig {
         if argv.iter().any(|a| a == "--force") {
             return Err(RefreshConfigError::ForceNotAllowed);
         }
+        if let Some(token) = argv.iter().find(|a| is_purge_token(a)) {
+            return Err(RefreshConfigError::PurgeNotAllowed {
+                flag: token.to_string(),
+            });
+        }
         let mut warnings = Vec::new();
         check_order(&argv, &mut warnings)?;
         let db_path = StoreConfig::from_env(get_env).db_path;
         let meta_path = meta_path_for(&db_path);
         let lock_path = lock_path_for(&db_path);
-        if let Some(v) = argv
-            .iter()
-            .position(|a| a == "--db-path")
-            .and_then(|i| argv.get(i + 1))
-        {
+        // the in-repo indexer accepts `--db-path VALUE` and `--db-path=VALUE`;
+        // a bare trailing `--db-path` counts as an empty value (the indexer rejects it)
+        let flag_value = argv.iter().enumerate().find_map(|(i, a)| {
+            if a == "--db-path" {
+                Some(argv.get(i + 1).cloned().unwrap_or_default())
+            } else {
+                a.strip_prefix("--db-path=").map(str::to_string)
+            }
+        });
+        if let Some(v) = &flag_value {
             if Path::new(v) != db_path {
                 warnings.push(format!(
                     "ARIADNE_REFRESH_CMD passes --db-path {v:?} but ariadne reads {db_path:?}; a manual index run cannot clear a timeout pause before restart"
-                ));
-            }
-        }
-        if let Some(tok) = argv.iter().find(|a| a.starts_with("--db-path=")) {
-            warnings.push(format!(
-                "ARIADNE_REFRESH_CMD passes {tok:?}, but index-codebase only accepts the split form --db-path VALUE; it would ignore it and write its default db"
-            ));
-        } else if !argv.iter().any(|a| a == "--db-path") {
-            let default = legacy_db_path(get_env);
-            if db_path != default {
-                warnings.push(format!(
-                    "ARIADNE_REFRESH_CMD has no --db-path but ariadne reads {}; index-codebase would write its default {} instead (add --db-path {})",
-                    db_path.display(),
-                    default.display(),
-                    db_path.display()
                 ));
             }
         }
@@ -400,7 +415,7 @@ impl Debouncer {
 
 /// Parse `repos[repo].lastIndexedAt` out of the indexer's `meta.json`.
 ///
-/// Mirrors `GlobalMeta` / `RepoMeta` in `index-codebase.ts:129-138`. Any
+/// Mirrors `GlobalMeta` / `RepoMeta` in `indexer/src/indexer/index-codebase.ts`. Any
 /// problem (bad JSON, missing repo, wrong type) gives `None`.
 pub fn last_indexed_at(meta_json: &[u8], repo: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(meta_json).ok()?;
@@ -1045,6 +1060,26 @@ mod tests {
     }
 
     #[test]
+    fn config_rejects_purge_tokens() {
+        for token in ["--purge-dead", "--purge-only", "--purge-repo"] {
+            let cmd = format!("x {{repo}} {token}");
+            assert_eq!(
+                cfg_from(&[("ARIADNE_REFRESH_CMD", cmd.as_str())]),
+                Err(RefreshConfigError::PurgeNotAllowed {
+                    flag: token.to_string()
+                }),
+                "{token}"
+            );
+        }
+        let eq = cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --purge-repo=/r")]);
+        assert!(matches!(
+            eq,
+            Err(RefreshConfigError::PurgeNotAllowed { .. })
+        ));
+        assert!(cfg_from(&[("ARIADNE_REFRESH_CMD", "x {repo} --purged")]).is_ok());
+    }
+
+    #[test]
     fn config_invalid_timeout_falls_back_with_warning() {
         for bad in ["0", "abc", "301"] {
             let c = ok_cfg(&[
@@ -1088,7 +1123,7 @@ mod tests {
         let h = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x {repo}"), ("HOME", "/h")]);
         assert_eq!(
             h.meta_path,
-            PathBuf::from("/h/.local/share/ai-coding/codebase.lance.meta.json")
+            PathBuf::from("/h/.local/share/ariadne/data/ariadne/codebase.lance.meta.json")
         );
     }
 
@@ -1118,7 +1153,7 @@ mod tests {
     }
 
     #[test]
-    fn config_warns_db_path_equals_form_ignored() {
+    fn config_db_path_equals_form_match_no_warning() {
         let c = ok_cfg(&[
             (
                 "ARIADNE_REFRESH_CMD",
@@ -1126,18 +1161,43 @@ mod tests {
             ),
             ("ARIADNE_DB_PATH", "/db"),
         ]);
-        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
-        assert!(c.warnings[0].contains("--db-path="));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
     #[test]
-    fn config_warns_custom_db_path_without_flag() {
+    fn config_warns_db_path_equals_form_mismatch() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --db-path=/other --ttl 3650",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--db-path"));
+    }
+
+    #[test]
+    fn config_warns_bare_trailing_db_path() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --ttl 3650 --db-path",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--db-path \"\""));
+    }
+
+    #[test]
+    fn config_custom_db_path_without_flag_no_warning() {
+        // the indexer inherits ARIADNE_DB_PATH from ariadne's environment
         let c = ok_cfg(&[
             ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
             ("ARIADNE_DB_PATH", "/db"),
         ]);
-        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
-        assert!(c.warnings[0].contains("has no --db-path"));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
     #[test]
@@ -1156,7 +1216,7 @@ mod tests {
             ("HOME", "/h"),
             (
                 "ARIADNE_DB_PATH",
-                "/h/.local/share/ai-coding/codebase.lance",
+                "/h/.local/share/ariadne/data/ariadne/codebase.lance",
             ),
         ]);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
@@ -1785,7 +1845,7 @@ mod tests {
         let h = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x {repo}"), ("HOME", "/h")]);
         assert_eq!(
             h.lock_path,
-            PathBuf::from("/h/.local/share/ai-coding/codebase.lance.refresh.lock")
+            PathBuf::from("/h/.local/share/ariadne/data/ariadne/codebase.lance.refresh.lock")
         );
     }
 

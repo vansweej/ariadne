@@ -1,0 +1,12 @@
+[
+  ["nomic-embed-text", "nomic-embed-text", true],
+  ["nomic-embed-text", "nomic-embed-text:latest", true],
+  ["nomic-embed-text:latest", "nomic-embed-text", true],
+  ["nomic-embed-text:v1.5", "nomic-embed-text", true],
+  ["nomic-embed-text", "nomic-embed-text:v1.5", true],
+  ["nomic-embed-text:v1.5", "nomic-embed-text:latest", true],
+  ["nomic-embed-text:v1.5", "nomic-embed-text:v1.5", true],
+  ["nomic-embed-text:v1.5", "nomic-embed-text:v2", false],
+  ["nomic-embed-text", "mxbai-embed-large", false],
+  ["nomic-embed-text:v1.5", "mxbai-embed-large:v1.5", false]
+]

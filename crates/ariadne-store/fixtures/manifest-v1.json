@@ -1,0 +1,5 @@
+{
+  "model": "nomic-embed-text",
+  "dim": 768,
+  "schema_version": 1
+}
