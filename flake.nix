@@ -2,10 +2,10 @@
   description = "ariadne - read-only codebase search MCP server";
 
   inputs = {
-    nixpkgs.url     = "github:nixos/nixpkgs/nixos-unstable";
+    nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     rust-overlay = {
-      url     = "github:oxalica/rust-overlay";
+      url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
@@ -14,7 +14,7 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ (import rust-overlay) ];
-        pkgs     = import nixpkgs { inherit system overlays; };
+        pkgs = import nixpkgs { inherit system overlays; };
 
         # Single version source of truth: rust-toolchain.toml.
         rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
@@ -54,6 +54,8 @@
             pkgs.git
             # Bun runs the TypeScript indexer in indexer/ (biome comes from its devDependencies).
             pkgs.bun
+            # The plan-cycle pipeline validates flake.nix with nixpkgs-fmt.
+            pkgs.nixpkgs-fmt
           ];
 
           env = {
