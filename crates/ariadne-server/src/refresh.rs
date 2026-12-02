@@ -16,7 +16,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use ariadne_store::config::{legacy_db_path, StoreConfig};
+use ariadne_store::config::StoreConfig;
 use async_trait::async_trait;
 use rustix::fs::{flock, FlockOperation};
 use rustix::io::Errno;
@@ -321,16 +321,6 @@ impl RefreshConfig {
             warnings.push(format!(
                 "ARIADNE_REFRESH_CMD passes {tok:?}, but index-codebase only accepts the split form --db-path VALUE; it would ignore it and write its default db"
             ));
-        } else if !argv.iter().any(|a| a == "--db-path") {
-            let default = legacy_db_path(get_env);
-            if db_path != default {
-                warnings.push(format!(
-                    "ARIADNE_REFRESH_CMD has no --db-path but ariadne reads {}; index-codebase would write its default {} instead (add --db-path {})",
-                    db_path.display(),
-                    default.display(),
-                    db_path.display()
-                ));
-            }
         }
         let timeout = parse_secs(
             get_env,
@@ -1088,7 +1078,7 @@ mod tests {
         let h = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x {repo}"), ("HOME", "/h")]);
         assert_eq!(
             h.meta_path,
-            PathBuf::from("/h/.local/share/ai-coding/codebase.lance.meta.json")
+            PathBuf::from("/h/.local/share/ariadne/data/ariadne/codebase.lance.meta.json")
         );
     }
 
@@ -1131,13 +1121,13 @@ mod tests {
     }
 
     #[test]
-    fn config_warns_custom_db_path_without_flag() {
+    fn config_custom_db_path_without_flag_no_warning() {
+        // the indexer inherits ARIADNE_DB_PATH from ariadne's environment
         let c = ok_cfg(&[
             ("ARIADNE_REFRESH_CMD", "/x/index-codebase {repo} --ttl 3650"),
             ("ARIADNE_DB_PATH", "/db"),
         ]);
-        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
-        assert!(c.warnings[0].contains("has no --db-path"));
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
     #[test]
@@ -1156,7 +1146,7 @@ mod tests {
             ("HOME", "/h"),
             (
                 "ARIADNE_DB_PATH",
-                "/h/.local/share/ai-coding/codebase.lance",
+                "/h/.local/share/ariadne/data/ariadne/codebase.lance",
             ),
         ]);
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
@@ -1785,7 +1775,7 @@ mod tests {
         let h = ok_cfg(&[("ARIADNE_REFRESH_CMD", "x {repo}"), ("HOME", "/h")]);
         assert_eq!(
             h.lock_path,
-            PathBuf::from("/h/.local/share/ai-coding/codebase.lance.refresh.lock")
+            PathBuf::from("/h/.local/share/ariadne/data/ariadne/codebase.lance.refresh.lock")
         );
     }
 

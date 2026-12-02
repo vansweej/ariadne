@@ -6,9 +6,11 @@ ai-coding, plus an optional, bounded external refresh: it embeds the query throu
 Ollama and runs an L2 nearest-neighbour search over the LanceDB table. It never creates,
 writes or deletes the data table itself; the optional refresh command is the indexer.
 
-Default database: `$HOME/.local/share/ai-coding/codebase.lance` (HOME only, like the TS
-store). `AI_CODING_CODEBASE_DB` is deliberately not honoured (the TS CLI ignores it too);
-`ARIADNE_DB_PATH` is the only override.
+Default database: `<data dir>/codebase.lance`, where the data dir is
+`$XDG_DATA_HOME/ariadne/data/ariadne`, else `$HOME/.local/share/ariadne/data/ariadne`
+(normally `~/.local/share/ariadne/data/ariadne/codebase.lance`). `ARIADNE_DB_PATH`
+overrides it. The pre-M4 store `$HOME/.local/share/ai-coding/codebase.lance` is no longer
+a default, and `AI_CODING_*` variables are not honoured.
 
 ## Tools
 
@@ -50,7 +52,7 @@ prefix only and should fall back to grep. The repo label is `(global)` when no
 
 | Variable | Default |
 | --- | --- |
-| `ARIADNE_DB_PATH` | `$HOME/.local/share/ai-coding/codebase.lance` |
+| `ARIADNE_DB_PATH` | `~/.local/share/ariadne/data/ariadne/codebase.lance` (XDG rule above) |
 | `ARIADNE_TABLE` | `codebase` |
 | `ARIADNE_EMBED_MODEL` | `nomic-embed-text` |
 | `ARIADNE_OLLAMA_URL` | `http://127.0.0.1:11434` |
