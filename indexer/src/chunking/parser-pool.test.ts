@@ -85,49 +85,26 @@ describe("ParserPool.hasGrammar()", () => {
 });
 
 describe("ParserPool constructor", () => {
-  it("uses AI_CODING_GRAMMARS_DIR env var when set", () => {
+  it("defaults to DEFAULT_GRAMMARS_DIR and ignores the legacy AI_CODING_GRAMMARS_DIR", () => {
     const original = process.env.AI_CODING_GRAMMARS_DIR;
     try {
       process.env.AI_CODING_GRAMMARS_DIR = "/env/grammars";
-      const pool = new ParserPool();
-      expect(pool.grammarPath("rust")).toBe("/env/grammars/tree-sitter-rust.wasm");
-    } finally {
-      if (original === undefined) {
-        process.env.AI_CODING_GRAMMARS_DIR = undefined;
-      } else {
-        process.env.AI_CODING_GRAMMARS_DIR = original;
-      }
-    }
-  });
-
-  it("falls back to DEFAULT_GRAMMARS_DIR when env var is unset", () => {
-    const original = process.env.AI_CODING_GRAMMARS_DIR;
-    try {
-      process.env.AI_CODING_GRAMMARS_DIR = undefined;
       const pool = new ParserPool();
       expect(pool.grammarPath("typescript")).toBe(
         join(DEFAULT_GRAMMARS_DIR, "tree-sitter-typescript.wasm"),
       );
     } finally {
-      if (original !== undefined) {
+      if (original === undefined) {
+        Reflect.deleteProperty(process.env, "AI_CODING_GRAMMARS_DIR");
+      } else {
         process.env.AI_CODING_GRAMMARS_DIR = original;
       }
     }
   });
 
-  it("uses the explicit grammarsDir argument over env var", () => {
-    const original = process.env.AI_CODING_GRAMMARS_DIR;
-    try {
-      process.env.AI_CODING_GRAMMARS_DIR = "/env/grammars";
-      const pool = new ParserPool("/explicit/path");
-      expect(pool.grammarPath("rust")).toBe("/explicit/path/tree-sitter-rust.wasm");
-    } finally {
-      if (original === undefined) {
-        process.env.AI_CODING_GRAMMARS_DIR = undefined;
-      } else {
-        process.env.AI_CODING_GRAMMARS_DIR = original;
-      }
-    }
+  it("uses the explicit grammarsDir argument", () => {
+    const pool = new ParserPool("/explicit/path");
+    expect(pool.grammarPath("rust")).toBe("/explicit/path/tree-sitter-rust.wasm");
   });
 });
 

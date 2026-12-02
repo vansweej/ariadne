@@ -1,26 +1,10 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { connect } from "@lancedb/lancedb";
 import { Field, FixedSizeList, Float32, Int32, Schema, Utf8 } from "apache-arrow";
 
 import type { EmbeddingResult } from "../embeddings";
 
 import type { CodeChunk } from "../chunk-types";
-
-/**
- * Default LanceDB path for the codebase table.
- * Overridable via the `AI_CODING_CODEBASE_DB` environment variable.
- */
-export const DEFAULT_CODEBASE_DB_PATH = join(
-  homedir(),
-  ".local",
-  "share",
-  "ai-coding",
-  "codebase.lance",
-);
-
-/** Name of the LanceDB table that stores codebase chunks. */
-const TABLE_NAME = "codebase";
+import { DEFAULT_TABLE } from "../config";
 
 /** Default TTL in days — rows older than this are purged automatically. */
 export const DEFAULT_TTL_DAYS = 30;
@@ -57,7 +41,7 @@ export interface CodebaseSearchResult extends CodebaseRow {
  * mergeInsert for per-file updates.
  *
  * @example
- * const store = new CodebaseStore();
+ * const store = new CodebaseStore("/path/to/codebase.lance");
  * await store.open(768);
  * await store.upsertFile("/repo/path", "src/main.ts", chunks, embeddings);
  * const results = await store.search(queryVec, 10);
@@ -66,8 +50,16 @@ export class CodebaseStore {
   readonly dbPath: string;
   private _table: Awaited<ReturnType<Awaited<ReturnType<typeof connect>>["openTable"]>> | undefined;
 
-  constructor(dbPath: string = process.env.AI_CODING_CODEBASE_DB ?? DEFAULT_CODEBASE_DB_PATH) {
+  /** Name of the table inside the database. */
+  readonly tableName: string;
+
+  /**
+   * @param dbPath    - LanceDB database directory, resolved by the caller (see `../config`).
+   * @param tableName - Table holding the chunks. Default: {@link DEFAULT_TABLE}.
+   */
+  constructor(dbPath: string, tableName: string = DEFAULT_TABLE) {
     this.dbPath = dbPath;
+    this.tableName = tableName;
   }
 
   /**
@@ -83,14 +75,14 @@ export class CodebaseStore {
     const db = await connect(this.dbPath);
     const tableNames = await db.tableNames();
 
-    if (tableNames.includes(TABLE_NAME)) {
-      this._table = await db.openTable(TABLE_NAME);
+    if (tableNames.includes(this.tableName)) {
+      this._table = await db.openTable(this.tableName);
     } else {
       if (dimensions === undefined) {
         throw new Error("CodebaseStore.open(): dimensions required when creating a new table");
       }
       const schema = buildSchema(dimensions);
-      this._table = await db.createTable(TABLE_NAME, [], { schema });
+      this._table = await db.createTable(this.tableName, [], { schema });
     }
   }
 

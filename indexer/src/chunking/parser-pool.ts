@@ -9,7 +9,8 @@ import type { Result } from "../backends/retrieval-result";
 /**
  * Default directory where tree-sitter `.wasm` grammar files are stored.
  *
- * Overridable via the `AI_CODING_GRAMMARS_DIR` environment variable.
+ * The CLI resolves the directory from `ARIADNE_GRAMMARS_DIR` (see `../config`);
+ * the constructor itself never reads the environment.
  * In production, this directory is populated by the home-manager Nix
  * activation script via `pkgs.fetchurl` derivations (see modules/grammars.nix).
  *
@@ -160,7 +161,7 @@ export class ParserPool {
    *   {@link resolveTreeSitterWasm}. Injected in tests to simulate a broken layout.
    */
   constructor(
-    grammarsDir: string = process.env.AI_CODING_GRAMMARS_DIR ?? DEFAULT_GRAMMARS_DIR,
+    grammarsDir: string = DEFAULT_GRAMMARS_DIR,
     resolveWasm: () => Result<string, TreeSitterRuntimeError> = () => resolveTreeSitterWasm(),
   ) {
     this.grammarsDir = grammarsDir;
@@ -212,7 +213,7 @@ export class ParserPool {
     const wasmPath = this.grammarPath(language);
     if (!existsSync(wasmPath)) {
       throw new Error(
-        `Grammar not found for language "${language}": ${wasmPath}\nRun home-manager switch to deploy grammars, or set AI_CODING_GRAMMARS_DIR.`,
+        `Grammar not found for language "${language}": ${wasmPath}\nRun home-manager switch to deploy grammars, or set ARIADNE_GRAMMARS_DIR.`,
       );
     }
 

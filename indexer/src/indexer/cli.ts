@@ -27,8 +27,9 @@ import { resolve } from "node:path";
 
 import { OllamaEmbedder, isOllamaReachable } from "../embeddings";
 
-import { DEFAULT_GRAMMARS_DIR, ParserPool, TreeSitterRuntimeError } from "../chunking/parser-pool";
-import { CodebaseStore, DEFAULT_CODEBASE_DB_PATH, DEFAULT_TTL_DAYS } from "../store/codebase-store";
+import { ParserPool, TreeSitterRuntimeError } from "../chunking/parser-pool";
+import { resolveIndexerConfig } from "../config";
+import { CodebaseStore, DEFAULT_TTL_DAYS } from "../store/codebase-store";
 import { TotalExclusionError, indexCodebase } from "./index-codebase";
 import { purgeDeadRepos, purgeRepo } from "./purge";
 
@@ -60,9 +61,10 @@ const purgeOnly = flag("--purge-only");
 const purgeRepoArg = option("--purge-repo", "");
 const ttlRaw = option("--ttl", String(DEFAULT_TTL_DAYS));
 const ttlDays = Number.parseInt(ttlRaw, 10);
-const dbPath = option("--db-path", DEFAULT_CODEBASE_DB_PATH);
-const model = option("--model", "nomic-embed-text");
-const grammarsDir = option("--grammars", DEFAULT_GRAMMARS_DIR);
+const config = resolveIndexerConfig((key) => process.env[key]);
+const dbPath = option("--db-path", config.dbPath);
+const model = option("--model", config.embedModel);
+const grammarsDir = option("--grammars", config.grammarsDir);
 const maxFileBytesRaw = option("--max-file-bytes", "");
 const maxFileSizeBytes = maxFileBytesRaw ? Number.parseInt(maxFileBytesRaw, 10) : undefined;
 const excludeGlobs = repeatableOption("--exclude");
@@ -86,7 +88,7 @@ if (maxFileSizeBytes !== undefined && Number.isNaN(maxFileSizeBytes)) {
   process.exit(1);
 }
 
-const store = new CodebaseStore(dbPath);
+const store = new CodebaseStore(dbPath, config.table);
 
 // ── offline-safe handlers (no Ollama needed) ─────────────────────────────────
 
@@ -125,7 +127,7 @@ if (purgeRepoArg) {
 // ── indexing (requires Ollama) ────────────────────────────────────────────────
 
 console.log("🔍  Checking Ollama availability…");
-const reachable = await isOllamaReachable();
+const reachable = await isOllamaReachable(config.ollamaUrl);
 if (!reachable) {
   console.error("❌  Ollama is not reachable at http://localhost:11434");
   console.error("    Start Ollama with: ollama serve");
@@ -143,7 +145,7 @@ if (ttlDays !== DEFAULT_TTL_DAYS) console.log(`⏱️   TTL: ${ttlDays} days`);
 if (maxFileSizeBytes !== undefined) console.log(`📏  Max file size: ${maxFileSizeBytes} bytes`);
 if (excludeGlobs.length > 0) console.log(`🚫  --exclude patterns: ${excludeGlobs.join(", ")}`);
 
-const embedder = new OllamaEmbedder(model);
+const embedder = new OllamaEmbedder(model, config.ollamaUrl);
 const pool = new ParserPool(grammarsDir);
 
 try {
