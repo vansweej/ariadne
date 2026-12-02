@@ -1,0 +1,2 @@
+[test]
+preload = ["./indexer/test/setup/sandbox-home.ts"]

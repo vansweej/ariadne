@@ -16,6 +16,19 @@ for (const key of Object.keys(process.env)) {
   }
 }
 
+// Bun 1.4 stores the string "undefined" when a test assigns `undefined` to an environment
+// variable (older Bun deleted it). The seeded tests rely on the old behaviour, so restore it.
+process.env = new Proxy(process.env, {
+  set(target, key, value) {
+    if (value === undefined) {
+      Reflect.deleteProperty(target, key);
+    } else {
+      Reflect.set(target, key, value);
+    }
+    return true;
+  },
+});
+
 process.on("exit", () => {
   try {
     rmSync(sandboxHome, { recursive: true, force: true });
