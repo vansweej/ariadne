@@ -28,7 +28,15 @@
         packages.default = rustPlatform.buildRustPackage {
           pname = "ariadne";
           version = "0.1.0";
-          src = ./.;
+          # Only the Rust workspace: indexer/ (Bun/TS) must not affect this derivation.
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              ./Cargo.toml
+              ./Cargo.lock
+              ./crates
+            ];
+          };
           cargoLock.lockFile = ./Cargo.lock;
           nativeBuildInputs = [
             pkgs.protobuf

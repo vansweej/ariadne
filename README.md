@@ -145,6 +145,7 @@ and that lock does not cover them yet.
 
     nix develop --command cargo test --workspace
     nix build
+    nix develop --command bash -c 'cd indexer && bun install --frozen-lockfile && bunx tsc --noEmit && bunx biome check . && bun test'
 
 Registration is managed by home-manager; set the MCP timeout above refresh plus embed
 time.
