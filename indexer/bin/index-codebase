@@ -1,0 +1,8 @@
+#!/bin/sh
+# M4 launcher for the ariadne indexer; M5 replaces it with the Nix-packaged binary.
+# Keeps the basename `index-codebase` so ariadne's refresh-template checks apply.
+# `exec` keeps fd 0, which carries ariadne's refresh lock when ariadne starts us.
+# `--no-env-file` stops bun from loading a `.env` file from the caller's cwd.
+set -eu
+dir=${ARIADNE_INDEXER_DIR:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)}
+exec "${ARIADNE_BUN:-bun}" run --no-env-file "$dir/src/indexer/cli.ts" "$@"

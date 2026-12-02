@@ -52,6 +52,8 @@
             pkgs.protobuf
             pkgs.cmake
             pkgs.git
+            # Bun runs the TypeScript indexer in indexer/ (biome comes from its devDependencies).
+            pkgs.bun
           ];
 
           env = {
