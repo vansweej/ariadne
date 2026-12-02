@@ -168,8 +168,9 @@ pub fn build_argv(template: &[String], repo: &str) -> Vec<String> {
 
 /// First argument after the program that does not start with `--`.
 ///
-/// Mirrors how the TS indexer picks its repo (`cli.ts:57`): option values are
-/// not skipped, so `--ttl 3650 /repo` takes `3650` as the repo.
+/// Deliberately stricter than the indexer (`indexer/src/indexer/args.ts`, which
+/// skips option values): the legacy ai-coding CLI took this token as the repo,
+/// so requiring the repo first is correct for both.
 pub fn first_positional(argv: &[String]) -> Option<&str> {
     argv.iter()
         .skip(1)
@@ -179,7 +180,8 @@ pub fn first_positional(argv: &[String]) -> Option<&str> {
 
 /// Path of the indexer's staleness metadata for `db_path`.
 ///
-/// Mirrors `index-codebase.ts:180`: the db path with `.meta.json` appended.
+/// Mirrors `metaPath` in `indexer/src/indexer/index-codebase.ts`: the db path
+/// with `.meta.json` appended.
 pub fn meta_path_for(db_path: &Path) -> PathBuf {
     let mut s: OsString = db_path.as_os_str().to_os_string();
     s.push(".meta.json");
@@ -306,21 +308,21 @@ impl RefreshConfig {
         let db_path = StoreConfig::from_env(get_env).db_path;
         let meta_path = meta_path_for(&db_path);
         let lock_path = lock_path_for(&db_path);
-        if let Some(v) = argv
-            .iter()
-            .position(|a| a == "--db-path")
-            .and_then(|i| argv.get(i + 1))
-        {
+        // the in-repo indexer accepts `--db-path VALUE` and `--db-path=VALUE`;
+        // a bare trailing `--db-path` counts as an empty value (the indexer rejects it)
+        let flag_value = argv.iter().enumerate().find_map(|(i, a)| {
+            if a == "--db-path" {
+                Some(argv.get(i + 1).cloned().unwrap_or_default())
+            } else {
+                a.strip_prefix("--db-path=").map(str::to_string)
+            }
+        });
+        if let Some(v) = &flag_value {
             if Path::new(v) != db_path {
                 warnings.push(format!(
                     "ARIADNE_REFRESH_CMD passes --db-path {v:?} but ariadne reads {db_path:?}; a manual index run cannot clear a timeout pause before restart"
                 ));
             }
-        }
-        if let Some(tok) = argv.iter().find(|a| a.starts_with("--db-path=")) {
-            warnings.push(format!(
-                "ARIADNE_REFRESH_CMD passes {tok:?}, but index-codebase only accepts the split form --db-path VALUE; it would ignore it and write its default db"
-            ));
         }
         let timeout = parse_secs(
             get_env,
@@ -390,7 +392,7 @@ impl Debouncer {
 
 /// Parse `repos[repo].lastIndexedAt` out of the indexer's `meta.json`.
 ///
-/// Mirrors `GlobalMeta` / `RepoMeta` in `index-codebase.ts:129-138`. Any
+/// Mirrors `GlobalMeta` / `RepoMeta` in `indexer/src/indexer/index-codebase.ts`. Any
 /// problem (bad JSON, missing repo, wrong type) gives `None`.
 pub fn last_indexed_at(meta_json: &[u8], repo: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(meta_json).ok()?;
@@ -1108,7 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn config_warns_db_path_equals_form_ignored() {
+    fn config_db_path_equals_form_match_no_warning() {
         let c = ok_cfg(&[
             (
                 "ARIADNE_REFRESH_CMD",
@@ -1116,8 +1118,33 @@ mod tests {
             ),
             ("ARIADNE_DB_PATH", "/db"),
         ]);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    }
+
+    #[test]
+    fn config_warns_db_path_equals_form_mismatch() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --db-path=/other --ttl 3650",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
         assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
-        assert!(c.warnings[0].contains("--db-path="));
+        assert!(c.warnings[0].contains("--db-path"));
+    }
+
+    #[test]
+    fn config_warns_bare_trailing_db_path() {
+        let c = ok_cfg(&[
+            (
+                "ARIADNE_REFRESH_CMD",
+                "/x/index-codebase {repo} --ttl 3650 --db-path",
+            ),
+            ("ARIADNE_DB_PATH", "/db"),
+        ]);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        assert!(c.warnings[0].contains("--db-path \"\""));
     }
 
     #[test]
