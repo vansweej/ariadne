@@ -87,9 +87,12 @@
           overlays = [ bun2nix.overlays.default ];
         };
 
+        # Tree-sitter grammar .wasm files (see nix/grammars.nix).
+        grammars = pkgs.callPackage ./nix/grammars.nix { };
+
         indexer = bunPkgs.callPackage ./nix/indexer.nix { };
 
-        indexerPackages = { inherit indexer; };
+        indexerPackages = { inherit indexer grammars; };
 
         indexerChecks = {
           # Regenerates the bun2nix output from indexer/bun.lock in the sandbox and
