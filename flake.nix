@@ -90,7 +90,7 @@
         # Tree-sitter grammar .wasm files (see nix/grammars.nix).
         grammars = pkgs.callPackage ./nix/grammars.nix { };
 
-        indexer = bunPkgs.callPackage ./nix/indexer.nix { };
+        indexer = bunPkgs.callPackage ./nix/indexer.nix { inherit grammars; };
 
         indexerPackages = { inherit indexer grammars; };
 

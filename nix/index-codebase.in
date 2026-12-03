@@ -1,0 +1,13 @@
+#!@shell@
+# ariadne indexer launcher, generated from nix/index-codebase.in by nix/indexer.nix.
+# The basename stays index-codebase: ariadne applies its strict refresh-template
+# checks only to that name. The last line must stay an exec: it keeps the pid
+# (a refresh timeout kills the process group) and fd 0, which carries ariadne's
+# refresh lock. --no-env-file and --config keep bun from reading .env or
+# bunfig.toml from the caller's directory; the directory itself is kept, so a
+# relative repository path resolves against it.
+set -eu
+export PATH="@git@/bin${PATH:+:$PATH}"
+export ARIADNE_GRAMMARS_DIR="${ARIADNE_GRAMMARS_DIR:-@grammars@}"
+export BUN_RUNTIME_TRANSPILER_CACHE_PATH="${BUN_RUNTIME_TRANSPILER_CACHE_PATH:-0}"
+exec "@bun@" run --no-env-file --config="@app@/bunfig.toml" "@app@/src/indexer/cli.ts" "$@"

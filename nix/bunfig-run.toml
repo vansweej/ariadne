@@ -1,0 +1,5 @@
+# Runtime bun configuration for the packaged index-codebase launcher, passed
+# with --config so that no bunfig.toml from the caller's directory is read.
+# Intentionally empty: the indexer needs no bun settings at run time. (The
+# development indexer/bunfig.toml only preloads a test helper from test/,
+# which the package does not ship.)
