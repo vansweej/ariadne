@@ -95,6 +95,14 @@
         indexerPackages = { inherit indexer grammars; };
 
         indexerChecks = {
+          # Packaged launcher behaviour: basename, exec, grammars default, strict
+          # arguments, cwd isolation, the refresh lock on fd 0 and no shipped tests.
+          # bunPkgs: the script runs under the same bun as the indexer.
+          indexer-wrapper = bunPkgs.runCommand "check-indexer-wrapper" { nativeBuildInputs = [ bunPkgs.bun ]; } ''
+            bash ${./nix/check-indexer-wrapper.sh} ${indexer} ${grammars}
+            touch "$out"
+          '';
+
           # Regenerates the bun2nix output from indexer/bun.lock in the sandbox and
           # diffs it against the committed indexer/bun.nix.generated, so a bun.lock
           # change without regenerating fails nix flake check.
