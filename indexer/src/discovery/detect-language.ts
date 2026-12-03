@@ -13,9 +13,10 @@ import { extname } from "node:path";
  * ## Adding a new language
  * 1. Add the extension → grammar name entry here.
  * 2. Add the AST node type entry in `chunking/node-extractors.ts`.
- * 3. Add the `pkgs.fetchurl` entry for the `.wasm` file in the home-manager
- *    Nix configuration (see `modules/grammars.nix`).
- * 4. Run `home-manager switch` to deploy the grammar.
+ * 3. Add the grammar's npm package, version and sha256 to `nix/grammars.nix`
+ *    (the `packages.grammars` flake output).
+ * 4. Rebuild with `nix build .#indexer --no-link --print-out-paths`; its
+ *    launcher points `ARIADNE_GRAMMARS_DIR` at the new grammars.
  */
 const EXT_TO_LANG: Readonly<Record<string, string>> = {
   // TypeScript / JavaScript

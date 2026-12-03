@@ -170,6 +170,8 @@ in-repo indexer refuses to write unless `--allow-legacy-store` is passed (exit 3
 
     nix develop --command cargo test --workspace
     nix build
+    nix build .#indexer .#grammars --no-link --print-out-paths
+    nix flake check
     nix develop --command bash -c 'cd indexer && bun install --frozen-lockfile && bunx tsc --noEmit && bunx biome check . && bun test'
 
 Registration is managed by home-manager; set the MCP timeout above refresh plus embed
@@ -182,7 +184,7 @@ time.
 - M3: safe index refresh (kill-on-timeout, backoff, hint). Done.
 - M3.1: cross-process refresh lock. Done.
 - M4: move the Bun indexer into this repo with its own XDG store and manifest. Done.
-- M5: Nix packaging of the indexer.
+- M5: Nix packaging of the indexer (`packages.indexer`, `packages.grammars`). Done.
 - M6: retire the agora `codebase-retrieval` tool and home-manager wrappers.
 - M7: remove `packages/codebase` from ai-coding.
 

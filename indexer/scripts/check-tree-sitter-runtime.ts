@@ -1,8 +1,8 @@
 /**
  * Post-install smoke check for the tree-sitter runtime.
  *
- * Usage (from the monorepo root or a Nix store output):
- *   bun packages/codebase/scripts/check-tree-sitter-runtime.ts [grammars-dir]
+ * Usage (from `indexer/` or the Nix package's `lib/ariadne-indexer` directory):
+ *   bun scripts/check-tree-sitter-runtime.ts [grammars-dir]
  *
  * 1. Initialises the core runtime through `ParserPool.getParser` with an empty
  *    grammars directory; reaching "Grammar not found" proves the runtime

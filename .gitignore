@@ -26,5 +26,6 @@ rustc-ice-*.txt
 # Ariadne
 /target
 result
+result-*
 *.lance/
 node_modules/

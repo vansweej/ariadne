@@ -11,8 +11,10 @@ import type { Result } from "../backends/retrieval-result";
  *
  * The CLI resolves the directory from `ARIADNE_GRAMMARS_DIR` (see `../config`);
  * the constructor itself never reads the environment.
- * In production, this directory is populated by the home-manager Nix
- * activation script via `pkgs.fetchurl` derivations (see modules/grammars.nix).
+ * This legacy path is only the fallback for unpackaged runs; home-manager
+ * still populates it for the ai-coding indexer until M6/M7. The Nix package's
+ * launcher (`nix/index-codebase.in`) sets `ARIADNE_GRAMMARS_DIR` to the
+ * `packages.grammars` store path built by `nix/grammars.nix`.
  *
  * Grammar files follow the naming convention:
  *   `tree-sitter-<language>.wasm`
@@ -140,7 +142,7 @@ async function initRuntimeFrom(
  * ## Adding a new language
  * 1. Add the extension mapping in `discovery/detect-language.ts`.
  * 2. Add the AST node types in `chunking/node-extractors.ts`.
- * 3. Deploy the `.wasm` file via `home-manager switch` (see docs/codebase-indexer.md).
+ * 3. Add the grammar's npm package, version and sha256 to `nix/grammars.nix`.
  *
  * @example
  * const pool = new ParserPool();
@@ -213,7 +215,7 @@ export class ParserPool {
     const wasmPath = this.grammarPath(language);
     if (!existsSync(wasmPath)) {
       throw new Error(
-        `Grammar not found for language "${language}": ${wasmPath}\nRun home-manager switch to deploy grammars, or set ARIADNE_GRAMMARS_DIR.`,
+        `Grammar not found for language "${language}": ${wasmPath}\nSet ARIADNE_GRAMMARS_DIR or --grammars to a directory with tree-sitter-${language}.wasm (the packaged index-codebase launcher defaults it to packages.grammars).`,
       );
     }
 

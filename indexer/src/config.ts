@@ -63,8 +63,9 @@ export function defaultDbPath(getEnv: GetEnv): string {
 
 /**
  * Default grammars directory `HOME/.local/share/ai-coding/grammars`, where
- * home-manager deploys the tree-sitter grammars today. M4 interim; M5 ships
- * the grammars with the packaged indexer.
+ * home-manager deploys grammars for the legacy ai-coding indexer (until
+ * M6/M7). Fallback only: the Nix package's launcher sets
+ * `ARIADNE_GRAMMARS_DIR` to its `packages.grammars` store path.
  */
 export function defaultGrammarsDir(getEnv: GetEnv): string {
   return join(nonEmpty(getEnv, "HOME") ?? ".", ".local", "share", "ai-coding", "grammars");

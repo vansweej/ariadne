@@ -6,14 +6,39 @@ copied) in M4. The ai-coding copy remains in place until M7.
 
 ## Run
 
+Packaged (Nix; aarch64-darwin, x86_64-linux, aarch64-linux):
+
+    nix build .#indexer --out-link result-indexer
+    ./result-indexer/bin/index-codebase <repo> --ttl 3650
+
+`result-*` links are git-ignored; `--no-link --print-out-paths` avoids the link
+entirely. `packages.indexer` holds the sources (without any `*.test.ts`) and a hoisted
+`node_modules` under `lib/ariadne-indexer`, installed by bun2nix from `indexer/bun.lock`
+via the committed `indexer/bun.nix.generated`, and the launcher `bin/index-codebase`
+(generated from `nix/index-codebase.in`). The launcher puts git on `PATH`, defaults
+`ARIADNE_GRAMMARS_DIR` to the `packages.grammars` store path (all six grammars), sets
+`BUN_RUNTIME_TRANSPILER_CACHE_PATH=0` unless it is set, and execs
+`bun run --no-env-file --config=<package>/bunfig.toml` (a comment-only runtime config):
+no `.env` or `bunfig.toml` from the caller's working directory is read, while relative
+repository paths still resolve against it. Use the store path (basename
+`index-codebase`) in `ARIADNE_REFRESH_CMD`. On Linux the prebuilt LanceDB addon is
+patched with autoPatchelf; on darwin the package is not fixed up.
+
+From a checkout (development):
+
     nix develop . --command bash -c 'cd indexer && bun install --frozen-lockfile'
     indexer/bin/index-codebase <repo> --ttl 3650
 
-The `indexer/bin/index-codebase` shim runs `bun run --no-env-file src/indexer/cli.ts`,
+The `indexer/bin/index-codebase` dev shim runs `bun run --no-env-file src/indexer/cli.ts`,
 so no `.env` from the caller's working directory is loaded. `ARIADNE_INDEXER_DIR`
 overrides the indexer checkout directory and `ARIADNE_BUN` the bun binary used to run
-it. M5 replaces this shim with a Nix package built with bun2nix and ships the
-tree-sitter grammars with it.
+it. The shim does not set `ARIADNE_GRAMMARS_DIR`.
+
+After any change to `indexer/bun.lock`, regenerate `indexer/bun.nix.generated` (the
+`bun-nix-fresh` check in `nix flake check` fails while it is stale). The file is
+generated output: never edit or format it.
+
+    nix develop . --command bash -c 'cd indexer && bun2nix -o bun.nix.generated'
 
 ## Options
 
@@ -48,7 +73,7 @@ be integers of at least 1; anything else (including non-numeric values) is exit 
 | `ARIADNE_TABLE` | `codebase` |
 | `ARIADNE_EMBED_MODEL` | `nomic-embed-text` |
 | `ARIADNE_OLLAMA_URL` | `http://127.0.0.1:11434` |
-| `ARIADNE_GRAMMARS_DIR` | `~/.local/share/ai-coding/grammars` (M4 interim; M5 ships grammars with the package) |
+| `ARIADNE_GRAMMARS_DIR` | the `packages.grammars` store path under the Nix launcher; otherwise `~/.local/share/ai-coding/grammars` |
 
 Command-line flags override these variables; empty values count as unset. Legacy
 `AI_CODING_*` variables are never read. When ariadne runs this indexer as its refresh
@@ -108,6 +133,8 @@ for a deliberate one-off write to the old store.
     nix develop . --command cargo test --workspace
     nix develop . --command cargo tarpaulin --workspace --fail-under 90
     nix build
+    nix build .#indexer .#grammars --no-link --print-out-paths
+    nix flake check
     nix develop . --command bash -c 'cd indexer && bun install --frozen-lockfile && bunx tsc --noEmit && bunx biome check . && bun test'
 
 Tests are hermetic: a sandboxed `HOME` is preloaded, embedders are mocked, stores live
